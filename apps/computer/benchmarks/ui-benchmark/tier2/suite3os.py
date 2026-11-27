@@ -508,7 +508,10 @@ def grade_trial(case, trial, suite20_dir=None):
 
         home = trial / "workspace"
         row["upstream_score"] = macarena_native.upstream_score(case, home)
-        effect = macarena_native.effects(case, home)
+        try:
+            effect = macarena_native.effects(case, home)
+        except (OSError, ValueError, RuntimeError):
+            effect = False
         if not effect or (case != "reorder-pdf" and row["upstream_score"] != 100):
             return finish("failed", "Saved macOS artifact did not satisfy the MacArena evaluator.")
     else:

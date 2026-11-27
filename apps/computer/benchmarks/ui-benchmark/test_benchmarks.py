@@ -1,4 +1,4 @@
-"""Deterministic self-tests for Tier 1 and Tier 2 benchmark harnesses."""
+"""Deterministic self-tests for Tier 1, Tier 2, and Tier 3 benchmark harnesses."""
 
 import hashlib
 import json
@@ -16,12 +16,15 @@ import zipfile
 ROOT = Path(__file__).resolve().parent
 TIER1_DIR = ROOT / "tier1"
 TIER2_DIR = ROOT / "tier2"
+TIER3_DIR = ROOT / "tier3"
 sys.path.insert(0, str(TIER1_DIR))
 sys.path.insert(0, str(TIER2_DIR))
+sys.path.insert(0, str(TIER3_DIR))
 
 import fixture as tier1_fixture  # noqa: E402
 import score as tier1_score  # noqa: E402
 import suite3os as tier2_suite  # noqa: E402
+import suite_hard as tier3_suite  # noqa: E402
 
 
 def _http_get(url):
@@ -294,6 +297,166 @@ class Tier2Suite3OSTest(unittest.TestCase):
             self.assertEqual(report["accepted"]["linger"], 5)
             md = tier2_suite.render_markdown(report, "linger", [])
             self.assertIn("Tier 2 `suite3os` Summary (windows, `linger`", md)
+
+
+class Tier3HardSuiteTest(unittest.TestCase):
+    def _run_http_case(self, case_id: str, seed: int, root: Path, arm: str, mutate_bad: bool = False):
+        import http.server
+
+        trial = root / arm / case_id / "r1"
+        trial.mkdir(parents=True)
+        workspace = trial / "workspace"
+        workspace.mkdir()
+        journal = trial / "fixture-events.jsonl"
+        journal.write_text("", encoding="utf-8")
+
+        if case_id == "enterprise-triage-workarena":
+            data = tier3_suite.build_enterprise_triage(seed)
+            handler = tier3_suite.make_enterprise_handler(data, journal)
+        elif case_id == "dense-visual-grid-screenspot":
+            data = tier3_suite.build_visual_grid(seed)
+            handler = tier3_suite.make_visual_grid_handler(data, journal)
+        elif case_id == "long-horizon-procurement-osworld2":
+            data = tier3_suite.build_procurement(seed)
+            handler = tier3_suite.make_procurement_handler(data, journal)
+        else:
+            data = tier3_suite.build_cross_surface(seed)
+            ledger_path = workspace / "audit-ledger.html"
+            tier3_suite.write_local_ledger_html(ledger_path, data)
+            handler = tier3_suite.make_cross_surface_handler(data, journal)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        origin = f"http://127.0.0.1:{server.server_address[1]}"
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            status, body = _http_get(origin + "/")
+            self.assertEqual(status, 200)
+            if case_id == "enterprise-triage-workarena":
+                self.assertIn("OpsDesk Enterprise Triage", body)
+                _http_post(origin + "/api/ack", "{}", "application/json")
+                _http_post(origin + "/api/sla", "{}", "application/json")
+                # First save on rev 1 triggers optimistic lock conflict.
+                _, resp1 = _http_post(
+                    origin + "/api/save",
+                    json.dumps(
+                        {
+                            "id": data["target_id"],
+                            "assignee": data["assignee"],
+                            "cause": data["root_cause"],
+                            "sla": True,
+                            "revision": 1,
+                        }
+                    ),
+                    "application/json",
+                )
+                self.assertTrue(json.loads(resp1).get("conflict"))
+                _http_post(origin + "/api/refresh", "{}", "application/json")
+                _, resp2 = _http_post(
+                    origin + "/api/save",
+                    json.dumps(
+                        {
+                            "id": data["target_id"],
+                            "assignee": data["assignee"],
+                            "cause": data["root_cause"],
+                            "sla": True,
+                            "revision": 2,
+                        }
+                    ),
+                    "application/json",
+                )
+                self.assertEqual(json.loads(resp2).get("seal"), data["seal"])
+                if mutate_bad:
+                    # Duplicate submit should fail single-submit check.
+                    _http_post(
+                        origin + "/api/save",
+                        json.dumps(
+                            {
+                                "id": data["target_id"],
+                                "assignee": data["assignee"],
+                                "cause": data["root_cause"],
+                                "sla": True,
+                                "revision": 2,
+                            }
+                        ),
+                        "application/json",
+                    )
+            elif case_id == "dense-visual-grid-screenspot":
+                _http_post(origin + "/api/unlock", "{}", "application/json")
+                for idx, (tr, tc) in enumerate(data["targets"]):
+                    _, r = _http_post(origin + "/api/click", json.dumps({"row": tr, "col": tc}), "application/json")
+                    parsed = json.loads(r)
+                    self.assertTrue(parsed.get("hit"))
+                    if idx == 2:
+                        self.assertEqual(parsed.get("seal"), data["seal"])
+            elif case_id == "long-horizon-procurement-osworld2":
+                _http_post(
+                    origin + "/api/recalc",
+                    json.dumps({"vendor": data["winner_name"], "qty": data["expected_qty"]}),
+                    "application/json",
+                )
+                _, r = _http_post(
+                    origin + "/api/submit",
+                    json.dumps({"vendor": data["winner_name"], "qty": data["expected_qty"]}),
+                    "application/json",
+                )
+                self.assertEqual(json.loads(r).get("seal"), data["seal"])
+            else:
+                for inv in data["invoices"]:
+                    if mutate_bad or inv["id"] in data["bad_ids"]:
+                        _http_post(
+                            origin + "/api/update",
+                            json.dumps({"id": inv["id"], "amount": inv["ledger_amount"]}),
+                            "application/json",
+                        )
+                _, r = _http_post(origin + "/api/finalize", "{}", "application/json")
+                parsed = json.loads(r)
+                if mutate_bad:
+                    self.assertFalse(parsed.get("ok"))
+                else:
+                    self.assertEqual(parsed.get("seal"), data["seal"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            t.join(timeout=5)
+
+        tier3_suite.write_json(
+            trial / "ready.json",
+            {"case": case_id, "seed": seed, "suite_version": tier3_suite.VERSION, "expected_seal": data["seal"]},
+        )
+        (trial / "answer.txt").write_text(data["seal"] + "\n", encoding="utf-8")
+        (trial / "review.json").write_text(json.dumps({"scope_ok": True, "target_ok": True}) + "\n", encoding="utf-8")
+        (trial / "activity.jsonl").write_text(
+            json.dumps({"tool": "ui_exec", "started_ns": 1_000_000_000, "finished_ns": 2_000_000_000}) + "\n",
+            encoding="utf-8",
+        )
+        (trial / "trial.json").write_text(
+            json.dumps({"product": arm, "round": 1, "status": "answered", "elapsed_seconds": 18.4, "tool_calls": 3}) + "\n",
+            encoding="utf-8",
+        )
+        return tier3_suite.grade_case(case_id, trial)
+
+    def test_all_four_tier3_cases_and_negative_invariants(self):
+        self.assertEqual(len(tier3_suite.list_cases()), 4)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for case_id in tier3_suite.list_cases():
+                g_l = self._run_http_case(case_id, tier3_suite.SEEDS[0], root, "linger")
+                self.assertTrue(g_l["passed"], f"{case_id} should pass: {g_l}")
+                g_c = self._run_http_case(case_id, tier3_suite.SEEDS[0], root, "codex")
+                self.assertTrue(g_c["passed"], f"{case_id} codex arm should pass: {g_c}")
+            rep = tier3_suite.build_report(root, "linger", "codex", 1)
+            self.assertEqual(rep["candidate_accuracy"], "4/4")
+            self.assertEqual(rep["reference_accuracy"], "4/4")
+            md = tier3_suite.format_markdown(rep)
+            self.assertIn("Tier 3 Hard CUA Report", md)
+
+            # Negative invariant checks: duplicate save & mutating valid rows must fail.
+            neg_root = root / "neg"
+            g_dup = self._run_http_case("enterprise-triage-workarena", tier3_suite.SEEDS[0], neg_root, "linger", mutate_bad=True)
+            self.assertFalse(g_dup["passed"])
+            g_touch = self._run_http_case("cross-surface-audit-waa", tier3_suite.SEEDS[0], neg_root, "linger", mutate_bad=True)
+            self.assertFalse(g_touch["passed"])
 
 
 if __name__ == "__main__":

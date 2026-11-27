@@ -128,6 +128,7 @@ func TestThreeOSComputerAndBrowserBench(t *testing.T) {
 			t.Logf("manager close warning: %v", err)
 		}
 	}()
+	attachBenchChromeOverride(t, ctx, m, "bench-agent-3os")
 
 	results := map[string]any{
 		"tier": "tier0",
@@ -679,4 +680,184 @@ func truncateBench(s string, max int) string {
 		return s
 	}
 	return s[:max] + "..."
+}
+
+// TestUIBenchmarkHost runs Linger's real unified ui_exec/ui_reset MCP server
+// (with isolated Agent browser and real OS desktop driver) for head-to-head
+// Tier 1 / Tier 2 / Tier 3 benchmark trials. Opt-in via LINGER_BENCH_HOST_DIR.
+func TestUIBenchmarkHost(t *testing.T) {
+	hostDir := os.Getenv("LINGER_BENCH_HOST_DIR")
+	if hostDir == "" {
+		t.Skip("opt-in live UI benchmark MCP host")
+	}
+	nodePath := firstNonEmpty(os.Getenv("LINGER_NODE"), os.Getenv("LINGER_PLAYWRIGHT_COMPAT_NODE"))
+	if nodePath == "" {
+		if resolved, err := exec.LookPath("node"); err == nil {
+			nodePath = resolved
+		}
+	}
+	playwrightEntry := os.Getenv("LINGER_PLAYWRIGHT_COMPAT_ENTRY")
+	if playwrightEntry == "" {
+		if candidate, err := filepath.Abs("../../../../node_modules/@playwright/mcp/cli.js"); err == nil {
+			if _, statErr := os.Stat(candidate); statErr == nil {
+				playwrightEntry = candidate
+			}
+		}
+	}
+	if nodePath == "" || playwrightEntry == "" {
+		t.Fatal("set LINGER_NODE and LINGER_PLAYWRIGHT_COMPAT_ENTRY")
+	}
+	cuaPath := os.Getenv("LINGER_COMPUTER_CUA_PATH")
+	if cuaPath != "" {
+		if _, err := os.Stat(cuaPath); err != nil {
+			cuaPath = ""
+		}
+	}
+	workDir := os.Getenv("LINGER_BENCH_WORKDIR")
+	if workDir == "" {
+		workDir = filepath.Join(hostDir, "workspace")
+	}
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stateDir := filepath.Join(hostDir, "state")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{}
+	for _, entry := range os.Environ() {
+		if k, v, ok := strings.Cut(entry, "="); ok && k != "" {
+			env[k] = v
+		}
+	}
+	m, err := New(Options{
+		StateDirectory:  stateDir,
+		NodePath:        nodePath,
+		PlaywrightEntry: playwrightEntry,
+		CuaPath:         cuaPath,
+		Environment:     env,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.noEverydayChrome = true
+	t.Cleanup(func() { _ = m.Close() })
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Minute)
+	defer cancel()
+
+	agentID := firstNonEmpty(os.Getenv("LINGER_BENCH_AGENT_ID"), "bench-ab-agent")
+	attachBenchChromeOverride(t, ctx, m, agentID)
+
+	spec := provider.OperationSpec{
+		AgentID:          agentID,
+		WorkingDirectory: workDir,
+	}
+	identity := mcpproxy.OperationIdentity{
+		OperationID:      firstNonEmpty(os.Getenv("LINGER_BENCH_OP_ID"), "bench-ab-op"),
+		ExecutionLeaseID: "bench-lease",
+		RuntimeType:      "codex",
+	}
+	set, err := mcpproxy.Open(ctx, nil, identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = set.Close() })
+
+	if err := m.Bind(ctx, spec, identity, set); err != nil {
+		t.Fatalf("Bind: %v", err)
+	}
+	if err := m.BindUI(ctx, spec, identity, set); err != nil {
+		t.Fatalf("BindUI: %v", err)
+	}
+	release, err := set.RegisterToolReviewer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+
+	var cfg struct {
+		Servers map[string]struct {
+			URL string `json:"url"`
+		} `json:"mcpServers"`
+	}
+	if err := json.Unmarshal(set.Config(), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	url := cfg.Servers["computer"].URL
+	if url == "" {
+		t.Fatalf("missing unified computer endpoint: %s", set.Config())
+	}
+	toolGuide := MacToolGuide
+	switch runtime.GOOS {
+	case "windows":
+		toolGuide = WindowsToolGuide
+	case "linux":
+		toolGuide = NativeLinuxToolGuide
+	}
+	info, _ := json.MarshalIndent(map[string]any{
+		"url":        url,
+		"os":         runtime.GOOS,
+		"arch":       runtime.GOARCH,
+		"work_dir":   workDir,
+		"tool_guide": toolGuide,
+		"cua_active": cuaPath != "" || runtime.GOOS == "linux",
+	}, "", "  ")
+	readyTmp := filepath.Join(hostDir, "endpoint.json.tmp")
+	readyPath := filepath.Join(hostDir, "endpoint.json")
+	if err := os.WriteFile(readyTmp, info, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(readyTmp, readyPath); err != nil {
+		t.Fatal(err)
+	}
+
+	stopPath := filepath.Join(hostDir, "stop")
+	for ctx.Err() == nil {
+		if _, err := os.Stat(stopPath); err == nil {
+			return
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+}
+
+func attachBenchChromeOverride(t *testing.T, ctx context.Context, m *Manager, agentID string) {
+	t.Helper()
+	explicitChrome := os.Getenv("LINGER_UI_BROWSER_CHROME")
+	if explicitChrome == "" {
+		return
+	}
+	chromeProfile, mkErr := os.MkdirTemp("", "linger-bench-chrome-*")
+	if mkErr != nil {
+		t.Fatal(mkErr)
+	}
+	chromeCmd := exec.CommandContext(ctx, explicitChrome, "--headless=new", "--remote-debugging-port=0", "--user-data-dir="+chromeProfile, "--no-first-run", "--no-default-browser-check", "about:blank")
+	if err := chromeCmd.Start(); err != nil {
+		_ = os.RemoveAll(chromeProfile)
+		t.Fatalf("start LINGER_UI_BROWSER_CHROME: %v", err)
+	}
+	chromeDone := make(chan struct{})
+	go func() { _ = chromeCmd.Wait(); close(chromeDone) }()
+	t.Cleanup(func() {
+		m.mu.Lock()
+		delete(m.browsers, agentID)
+		m.mu.Unlock()
+		if chromeCmd.Process != nil {
+			_ = chromeCmd.Process.Kill()
+		}
+		<-chromeDone
+		_ = os.RemoveAll(chromeProfile)
+	})
+	var debugPort string
+	for deadline := time.Now().Add(30 * time.Second); debugPort == "" && time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+		if data, err := os.ReadFile(filepath.Join(chromeProfile, "DevToolsActivePort")); err == nil {
+			debugPort, _, _ = strings.Cut(string(data), "\n")
+		}
+	}
+	if debugPort == "" {
+		t.Fatal("LINGER_UI_BROWSER_CHROME did not open debugging port")
+	}
+	m.mu.Lock()
+	m.browsers[agentID] = &nativeBrowser{endpoint: "http://127.0.0.1:" + debugPort, done: make(chan struct{})}
+	m.mu.Unlock()
 }

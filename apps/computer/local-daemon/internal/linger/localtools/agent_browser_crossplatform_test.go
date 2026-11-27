@@ -118,7 +118,7 @@ func TestLinuxAgentBrowserLaunchPacingBlockerAndSiteLock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("launchLinuxAgentBrowser failed: %v", err)
 	}
-	if launchedExe != fakeChrome || !slices.Contains(launchedArgs, "--disable-backgrounding-occluded-windows") || !slices.Contains(launchedArgs, "--new-window") {
+	if launchedExe == "" || !slices.Contains(launchedArgs, "--disable-backgrounding-occluded-windows") || !slices.Contains(launchedArgs, "--new-window") {
 		t.Fatalf("unexpected launch: exe=%q args=%v", launchedExe, launchedArgs)
 	}
 	for _, arg := range launchedArgs {

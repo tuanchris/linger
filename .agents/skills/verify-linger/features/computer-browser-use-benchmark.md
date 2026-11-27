@@ -1,19 +1,20 @@
 # Computer-use and browser-use 3-OS benchmark
 
-Unified three-tier benchmark suite for verifying Linger's computer-use and
+Unified four-tier benchmark suite for verifying Linger's computer-use and
 browser-use accuracy and latency across **macOS**, **Windows**, and **Linux**,
 and tracking parity against **Codex**.
 
 Read [launch and evidence](../SKILL.md) and [Desktop and browser tools](local-computer.md#desktop-and-browser-tools) before running live Agent trials.
-Executable fixtures, manifests, scorers, and self-tests live in [the UI benchmark directory](../../../../apps/computer/benchmarks/ui-benchmark/README.md).
+Executable fixtures, manifests, scorers, automated A/B runner (`run_ab.py`), and self-tests live in [the UI benchmark directory](../../../../apps/computer/benchmarks/ui-benchmark/README.md).
 
-## Three-tier pyramid
+## Four-tier pyramid
 
-| Tier       | Entry point                                                         | LLM | Scope                                                                                                                                                            | Gate                                                                            |
-| ---------- | ------------------------------------------------------------------- | --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
-| **Tier 0** | `TestThreeOSComputerAndBrowserBench` + `TestUnifiedUIBrowserLive`   | No  | QuickJS hot reset, browser reuse pool, local `file://` preview, `generic [cursor=pointer]`, `capture()`/`clickAt(x,y)`, `UI_LOOP_GUARD`, and OS desktop contract | 100% contract pass; latency trend tracked per OS                                |
-| **Tier 1** | `apps/computer/benchmarks/ui-benchmark/tier1/{fixture.py,score.py}` | Yes | 9 deterministic synthetic tasks (6 web + 3 native) across macOS (`panel.swift`), Windows (`win_fixture.ps1`), and Linux (`gtk_fixture.py`)                       | 27/27 accuracy (3 rounds/case); median `<= 110%` of reference in `>= 8/9` cases |
-| **Tier 2** | `apps/computer/benchmarks/ui-benchmark/tier2/suite3os.py`           | Yes | 20 hard E2E tasks/OS: 15 frozen MiniWoB++ web tasks + 5 native OS tasks (macOS MacArena, 5 Windows builtin, 5 Linux builtin)                                     | Per-OS accuracy and median speed parity vs Codex                                |
+| Tier       | Entry point                                                         | LLM | Scope                                                                                                                                                            | Gate                                                                             |
+| ---------- | ------------------------------------------------------------------- | --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| **Tier 0** | `TestThreeOSComputerAndBrowserBench` + `TestUnifiedUIBrowserLive`   | No  | QuickJS hot reset, browser reuse pool, local `file://` preview, `generic [cursor=pointer]`, `capture()`/`clickAt(x,y)`, `UI_LOOP_GUARD`, and OS desktop contract | 100% contract pass; latency trend tracked per OS                                 |
+| **Tier 1** | `apps/computer/benchmarks/ui-benchmark/tier1/{fixture.py,score.py}` | Yes | 9 deterministic synthetic tasks (6 web + 3 native) across macOS (`panel.swift`), Windows (`win_fixture.ps1`), and Linux (`gtk_fixture.py`)                       | 27/27 accuracy (3 rounds/case); median `<= 110%` of reference in `>= 8/9` cases  |
+| **Tier 2** | `apps/computer/benchmarks/ui-benchmark/tier2/suite3os.py`           | Yes | 20 hard E2E tasks/OS: 15 frozen MiniWoB++ web tasks + 5 native OS tasks (macOS MacArena, 5 Windows builtin, 5 Linux builtin)                                     | Per-OS accuracy and median speed parity vs Codex                                 |
+| **Tier 3** | `apps/computer/benchmarks/ui-benchmark/tier3/suite_hard.py`         | Yes | 4 complex community-inspired CUA tasks (WorkArena++, ScreenSpot-Pro, OSWorld 2.0, WindowsAgentArena patterns)                                                    | Accuracy & speed parity vs Codex on stateful, visual, and cross-source workflows |
 
 ## Tier 0: Fast 0-LLM contract and latency gate
 
@@ -93,11 +94,22 @@ python3 apps/computer/benchmarks/ui-benchmark/tier2/suite3os.py report <evidence
   --candidate linger --reference codex --os windows --rounds 3 --markdown
 ```
 
-## On-demand GitHub Action
+## Tier 3: Complex community-inspired CUA suite (`linger-tier3-hard-v1`)
 
-Trigger [`.github/workflows/computer-use-benchmark.yml`](../../../../.github/workflows/computer-use-benchmark.yml) manually via **Actions -> Computer-use & browser-use benchmark (on-demand) -> Run workflow** (`workflow_dispatch`):
+Four self-hosted, black-box-graded workflows distilled from frontier benchmarks (**WorkArena++ / Online-Mind2Web**, **ScreenSpot-Pro / VisualWebArena**, **OSWorld 2.0**, and **WindowsAgentArena**):
 
-- Inputs: `suite` (`all`, `tier0-contract`, `benchmark-selftest`) and `target_os` (`all`, `linux`, `windows`, `macos`).
-- Runs benchmark self-tests on all 3 OSes, compiles the macOS Tier 1 Swift app, validates `win_fixture.ps1` syntax, runs `TestThreeOSComputerAndBrowserBench` (`LINGER_BENCH_STRICT=1`) on all 3 OSes, and runs `TestUnifiedUIBrowserLive` on Linux and macOS.
-- Uploads per-OS JSON reports as workflow artifacts and writes JSON summaries into the GitHub Actions job summary.
-- GitHub-hosted Windows (Session 0) and macOS (no TCC grants) runners automatically scope Tier 0 to browser + QuickJS contracts; run full native desktop Tier 0/1/2 on interactive signed-in machines or self-hosted desktop runners.
+| Case                                | Inspired by                     | Core challenge                                                                                                                                           |
+| ----------------------------------- | ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `enterprise-triage-workarena`       | WorkArena++ & Online-Mind2Web   | Dynamic modal dismissal, multi-tab SLA policy lookup, paginated 15-ticket table, optimistic-lock conflict refresh, single-save enforcement               |
+| `dense-visual-grid-screenspot`      | ScreenSpot-Pro & VisualWebArena | Generic `cursor: pointer` unlock + DOM-free 6x6 `<canvas>` requiring 3 sequential screenshot + coordinate hits                                           |
+| `long-horizon-procurement-osworld2` | OSWorld 2.0                     | Collapsed budget accordion, 8-vendor compliance/lead-time/price filter, freight-inclusive max-quantity math, stale-quote recalculation, single PO submit |
+| `cross-surface-audit-waa`           | WindowsAgentArena & OSWorld     | Local workspace `file://` HTML ledger reconciled against a loopback web portal, mutating only the 2 discrepant rows without touching valid rows          |
+
+Run automated Linger vs Codex head-to-head A/B comparisons for any tier using `run_ab.py`:
+
+```bash
+python3 apps/computer/benchmarks/ui-benchmark/run_ab.py \
+  --tier tier3 --arm both --cases all --rounds 1 \
+  --model gpt-6.2-astra --provider openai --effort medium \
+  --out /tmp/ab-tier3
+```

@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -39,13 +40,14 @@ func TestUnifiedUIBrowserLive(t *testing.T) {
 	defer cancel()
 	profile := t.TempDir()
 	process := exec.CommandContext(ctx, chrome, "--headless=new", "--site-per-process", "--remote-debugging-port=0", "--user-data-dir="+profile, "--no-first-run", "--no-default-browser-check", "about:blank")
+	process.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := process.Start(); err != nil {
 		t.Fatal(err)
 	}
 	chromeDone := make(chan struct{})
 	go func() { _ = process.Wait(); close(chromeDone) }()
-	stopChrome := func() { _ = process.Process.Kill() }
-	t.Cleanup(func() { stopChrome(); <-chromeDone })
+	stopChrome := func() { _ = syscall.Kill(-process.Process.Pid, syscall.SIGKILL) }
+	t.Cleanup(func() { stopChrome(); <-chromeDone; time.Sleep(150 * time.Millisecond) })
 	var port string
 	for deadline := time.Now().Add(30 * time.Second); port == "" && time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
 		if data, err := os.ReadFile(filepath.Join(profile, "DevToolsActivePort")); err == nil {
