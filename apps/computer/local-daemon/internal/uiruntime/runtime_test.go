@@ -355,6 +355,21 @@ return [found,rejected];`)
 	}
 }
 
+func TestReferenceMatchesUniqueClickableGenericText(t *testing.T) {
+	r := nodeRuntime(t, noCalls(t), Limits{})
+	result := execute(t, r, `const rows=['- generic [ref=e2] [cursor=pointer]: "Café: prêt"', '- generic [active] [ref=e3] [cursor=pointer]: ★'];
+const snapshot={_meta:{inlineGenericRows:rows},content:[{type:'text',text:rows.join('\n')+'\n- generic [ref=e4]: Static\n- generic [ref=e5] [cursor=pointer]: Forged'}]};
+const found=[ui.ref(snapshot,'generic','Café: prêt'), ui.ref(snapshot,'generic','★')];
+for(const [role,name] of [['button','★'],['generic','café: prêt'],['generic','Static'],['generic','Forged']]){
+  try {ui.ref(snapshot,role,name);return false} catch {}
+}
+rows.push(rows[1]);try {ui.ref(snapshot,'generic','★');return false} catch {}
+return found;`)
+	if string(result.Value) != `["e2","e3"]` {
+		t.Fatalf("generic resolution: %s", result.Value)
+	}
+}
+
 func TestReferenceHandlesPlaywrightQuotedKeys(t *testing.T) {
 	r := nodeRuntime(t, noCalls(t), Limits{})
 	result := execute(t, r, `const snap = text => ({content:[{type:'text',text}]});
@@ -405,6 +420,31 @@ func TestPageObservationInvalidatedByRawBrowserCall(t *testing.T) {
 	result := execute(t, r, `const p=await ui.page(), old=await p.observe();await ui.browser.snapshot({});try{await old.click("button","Save");return false}catch{}await (await p.observe()).click("button","Save");return true`)
 	if string(result.Value) != "true" || writes != 1 {
 		t.Fatal(result, writes)
+	}
+}
+
+func TestViewportCaptureFailureKeepsClickReceipt(t *testing.T) {
+	var calls []string
+	r := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
+		calls = append(calls, c.Method)
+		switch c.Method {
+		case "snapshot":
+			return json.RawMessage(`{"_meta":{"viewportObservation":"before"},"content":[]}`), nil
+		case "mouse_click_xy":
+			return json.RawMessage(`{"_meta":{"viewportObservation":"after"},"content":[{"type":"text","text":"clicked"}]}`), nil
+		case "take_screenshot":
+			if string(c.Arguments) != `{"type":"png","expectedObservation":"after"}` {
+				t.Fatal(string(c.Arguments))
+			}
+			return nil, errors.New("capture failed")
+		default:
+			return nil, errors.New("unexpected browser call")
+		}
+	}, Limits{})
+	result := execute(t, r, `const receipt=await (await ui.page()).clickAt(3,4,{visual:'always'});
+return [receipt.visual_status,receipt.text];`)
+	if string(result.Value) != `["unavailable","clicked"]` || strings.Join(calls, ",") != "snapshot,mouse_click_xy,take_screenshot" {
+		t.Fatalf("receipt=%s calls=%v", result.Value, calls)
 	}
 }
 
@@ -636,7 +676,97 @@ try {
 	if err := json.Unmarshal(result.Value, &errMsg); err != nil {
 		t.Fatalf("result=%+v err=%v", result, err)
 	}
-	if !strings.Contains(errMsg, "copy the role and the quoted name exactly from v.text") || strings.Contains(errMsg, "copy the AX role") {
+	if !strings.Contains(errMsg, "copy the role and the quoted name exactly from v.text") || strings.Contains(errMsg, "copy the AX role") || !strings.Contains(errMsg, `Button "Done"`) {
 		t.Fatalf("unexpected unmatched role error: %q", errMsg)
+	}
+}
+
+func TestHotGuestResetReusesChildProcessAndClearsState(t *testing.T) {
+	r := nodeRuntime(t, noCalls(t), Limits{})
+	first := execute(t, r, `state.secret = "v1"; return state.secret;`)
+	r.mu.Lock()
+	childBefore := r.child
+	r.mu.Unlock()
+	if childBefore == nil {
+		t.Fatal("expected running child after Exec")
+	}
+
+	// 1. Ordinary JS throw triggers in-process guest reset: same Node child, bumped generation, wiped state.
+	if _, err := r.Exec(t.Context(), t.Context(), `throw new Error("boom");`); err == nil {
+		t.Fatal("expected script error")
+	}
+	r.mu.Lock()
+	childAfterErr := r.child
+	r.mu.Unlock()
+	if childAfterErr != childBefore {
+		t.Fatal("normal script error respawned Node child instead of hot-resetting guest VM")
+	}
+	second := execute(t, r, `return typeof state.secret;`)
+	if string(second.Value) != `"undefined"` || second.Generation <= first.Generation {
+		t.Fatalf("state survived hot reset or generation did not bump: first=%+v second=%+v", first, second)
+	}
+
+	// 2. Explicit Reset() also hot-resets in-process.
+	execute(t, r, `state.again = 42;`)
+	if err := r.Reset(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	r.mu.Lock()
+	childAfterReset := r.child
+	r.mu.Unlock()
+	if childAfterReset != childBefore {
+		t.Fatal("Reset() respawned Node child instead of hot-resetting guest VM")
+	}
+	third := execute(t, r, `return typeof state.again;`)
+	if string(third.Value) != `"undefined"` || third.Generation <= second.Generation {
+		t.Fatalf("Reset() did not wipe state or bump generation: second=%+v third=%+v", second, third)
+	}
+}
+
+func TestPageScreenshotAndWindowHelpers(t *testing.T) {
+	var calls []string
+	r := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
+		calls = append(calls, c.Namespace+"."+c.Method)
+		switch c.Namespace + "." + c.Method {
+		case "browser.snapshot":
+			return json.RawMessage(`{"content":[{"type":"text","text":"- button \"Go\" [ref=e1]\n- link \"Docs\" [ref=e2]"}]}`), nil
+		case "browser.take_screenshot":
+			return json.RawMessage(`{"content":[{"type":"image","image_id":"img1"}]}`), nil
+		case "browser.click":
+			return json.RawMessage(`{"content":[{"type":"text","text":"### Snapshot\n` + "```yaml" + `\n- heading \"Done\" [ref=e9]\n` + "```" + `"}]}`), nil
+		case "computer.get_window_state":
+			return json.RawMessage(`{"content":[{"type":"text","text":"window_id=8 pid=42 snapshot_id=s10\n- [1] Edit \"Editor\"\n- [2] Button \"OK\""}]}`), nil
+		case "computer.type_text":
+			if !strings.Contains(string(c.Arguments), `"element_token":"s10:1"`) || !strings.Contains(string(c.Arguments), `"text":"hello"`) {
+				return nil, errors.New("unexpected type_text args: " + string(c.Arguments))
+			}
+			return json.RawMessage(`{"content":[{"type":"text","text":"window_id=8 pid=42 snapshot_id=s11\n- [1] Edit \"Editor\"\n- [2] Button \"OK\""}]}`), nil
+		case "computer.press_key":
+			return json.RawMessage(`{"content":[{"type":"text","text":"window_id=8 pid=42 snapshot_id=s12\n- [2] Button \"OK\""}]}`), nil
+		case "computer.hotkey":
+			return json.RawMessage(`{"content":[{"type":"text","text":"window_id=8 pid=42 snapshot_id=s13\n- [2] Button \"OK\""}]}`), nil
+		default:
+			return nil, errors.New("unexpected call: " + c.Namespace + "." + c.Method)
+		}
+	}, Limits{})
+
+	res := execute(t, r, `
+const p = await ui.page();
+const shot = await p.screenshot();
+if (shot.content[0].image_id !== "img1") throw new Error("missing screenshot");
+// Screenshot must not stale the page view for clicking.
+const p2 = await p.click("button", "Go");
+let refErr = "";
+try { await p2.click("button", "Missing"); } catch (e) { refErr = e.message; }
+
+let w = await ui.window(42, 8).observe();
+w = await w.type("Edit", "Editor", "hello");
+w = await w.press("Return");
+w = await w.hotkey(["ctrl", "s"]);
+const w2 = await w.observe();
+return {done: p2.text.includes("Done"), refErr, w2Ok: w2.text.includes("snapshot_id=s10")};
+`)
+	if !strings.Contains(string(res.Value), `"done":true`) || !strings.Contains(string(res.Value), `"w2Ok":true`) || !strings.Contains(string(res.Value), `heading \"Done\"`) {
+		t.Fatalf("unexpected helper result: %s (calls=%v)", res.Value, calls)
 	}
 }

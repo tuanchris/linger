@@ -101,9 +101,28 @@ func (m *Manager) nativeBrowserFor(ctx context.Context, agentID string) (*native
 	// Playwright's launcher sets the same three flags. Without them, an
 	// occluded window stops animation frames and clicks wait forever for a
 	// "stable" element. --use-mock-keychain keeps the profile's sign-ins
-	// when the macOS login keychain is locked (see agentChromeArgs).
-	cmd := exec.Command(executable, "--user-data-dir="+profile, "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "--disable-background-mode", "--use-mock-keychain",
-		"--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding", "--disable-background-timer-throttling", "about:blank")
+	// when the macOS login keychain is locked (see agentChromeArgs);
+	// --password-store=basic prevents Linux Chromium from activating
+	// gnome-keyring / gcr-prompter and hanging on an unlock prompt.
+	args := []string{
+		"--user-data-dir=" + profile,
+		"--remote-debugging-address=127.0.0.1",
+		"--remote-debugging-port=0",
+		"--no-first-run",
+		"--no-default-browser-check",
+		"--disable-background-mode",
+		"--use-mock-keychain",
+	}
+	if runtime.GOOS == "linux" {
+		args = append(args, "--password-store=basic")
+	}
+	args = append(args,
+		"--disable-backgrounding-occluded-windows",
+		"--disable-renderer-backgrounding",
+		"--disable-background-timer-throttling",
+		"about:blank",
+	)
+	cmd := exec.Command(executable, args...)
 	cmd.Env = m.env
 	// Stdio stays on /dev/null. A pipe would stay open in Chrome's detached
 	// crashpad handler and turn every clean stop into a WaitDelay error.

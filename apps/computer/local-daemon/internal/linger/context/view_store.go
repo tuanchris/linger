@@ -149,6 +149,8 @@ type ViewStore struct {
 	skills                  skillPackageCache
 	connectedMu             sync.Mutex
 	connected               time.Time
+	// goos overrides runtime.GOOS for Skill OS filtering in tests.
+	goos string
 }
 
 func OpenViewStore(path, root string, client *http.Client) (*ViewStore, error) {

@@ -83,6 +83,17 @@ type Manager struct {
 	// not confirmed; cleanup retries and the daemon stop close them again.
 	userChromeStray   []*userChromeSession
 	closingUserChrome bool
+	// agentBrowserSessions keeps idle Playwright MCP + CDP proxy pairs for
+	// dedicated Agent browsers; see checkoutAgentBrowser.
+	agentBrowserSessions map[string]*agentBrowserSession
+	agentBrowserStray    []*agentBrowserSession
+	closingAgentBrowser  bool
+	// idleCua and idleLinux retain one warm, cleanly reset desktop driver
+	// client across Operations to avoid repeated process cold starts.
+	idleCua      *pooledCuaClient
+	closingCua   bool
+	idleLinux    *pooledLinuxClient
+	closingLinux bool
 	// catalogMu serializes discovery so concurrent misses start one catalog.
 	catalogMu sync.Mutex
 	cachedKey catalogKey
@@ -178,9 +189,15 @@ type operation struct {
 	// userChromeSession is the shared connection behind browser in the
 	// owner's everyday Chrome; the Operation returns it instead of closing it.
 	userChromeSession *userChromeSession
-	nativeBrowser     *nativeBrowser
-	nativeProxy       *nativeCDPProxy
-	cua               *cuaSession
+	// agentBrowserSession is the pooled Playwright MCP + CDP proxy behind
+	// browser and nativeProxy for an Agent's dedicated browser.
+	agentBrowserSession *agentBrowserSession
+	// preview serves workspace files over a private loopback URL for file://
+	// browser_navigate calls without granting Chromium unrestricted file://.
+	preview       *workspacePreview
+	nativeBrowser *nativeBrowser
+	nativeProxy   *nativeCDPProxy
+	cua           *cuaSession
 	// computerErr reports a missing desktop driver. Browser and file tools
 	// stay available without it.
 	computerErr error
@@ -232,10 +249,12 @@ type operation struct {
 	// chromeInputs counts the inputs this task sent the Computer's own
 	// Chrome, chromeBlocked names the check it reported there, and
 	// chromeSites are the sites it opened there; see paceAgentChrome.
-	// Guarded by mu.
-	chromeInputs  int
-	chromeBlocked string
-	chromeSites   map[string]bool
+	// linuxAgentBrowser marks a Linux Operation running in paced agent-browser
+	// mode. Guarded by mu.
+	chromeInputs      int
+	chromeBlocked     string
+	chromeSites       map[string]bool
+	linuxAgentBrowser bool
 	// chromeHeld holds each window this task opened with launch_app to
 	// what it showed after the task's last input there, chromePID is the
 	// browser they belong to and chromeWindow the latest of them; see
@@ -466,10 +485,15 @@ func (op *operation) ensureCua(ctx context.Context) (*cuaSession, error) {
 		return op.cua, nil
 	}
 	open := op.manager.openCuaSession
-	if open == nil {
-		open = op.manager.openCua
+	var (
+		session *cuaSession
+		err     error
+	)
+	if open != nil {
+		session, _, err = open(ctx, op)
+	} else {
+		session, _, err = op.manager.openCuaWithCatalog(ctx, op, false)
 	}
-	session, _, err := open(ctx, op)
 	if err != nil {
 		if session == nil {
 			return nil, err
@@ -688,6 +712,7 @@ func (m *Manager) startPlaywright(ctx context.Context, launch playwrightLaunch) 
 	if err := privatefs.EnsureDir(launch.output); err != nil {
 		return nil, err
 	}
+	launch.config["capabilities"] = []string{"vision"}
 	launch.config["codegen"] = "none"
 	launch.config["outputDir"] = launch.output
 	data, _ := json.Marshal(launch.config)
@@ -758,7 +783,9 @@ func (op *operation) close() error {
 			_ = server.server.Close()
 		}
 		op.active.Wait()
+		op.preview.close()
 		browser := op.browser
+		proxyOwnedByPool := false
 		if session := op.userChromeSession; session != nil {
 			// The session owns browser. One whose close is unconfirmed stays
 			// with this task, so cleanup retries reach its original child.
@@ -768,6 +795,15 @@ func (op *operation) close() error {
 				op.closeErr = errors.Join(op.closeErr, err)
 			} else {
 				op.browser, op.userChromeSession = nil, nil
+			}
+		} else if session := op.agentBrowserSession; session != nil {
+			healthy := op.browserUnknown == nil
+			browser = nil
+			proxyOwnedByPool = true
+			if err := op.manager.releaseAgentBrowser(session, healthy); err != nil {
+				op.closeErr = errors.Join(op.closeErr, err)
+			} else {
+				op.browser, op.nativeProxy, op.agentBrowserSession = nil, nil, nil
 			}
 		}
 		// No call of this task runs any more, so its seat in the everyday
@@ -780,9 +816,11 @@ func (op *operation) close() error {
 			op.releaseChromeProfile()
 		}
 		op.closeErr = errors.Join(op.closeErr, op.browserCatalog.close(), browser.close())
-		op.closeErr = errors.Join(op.closeErr, op.closeNativeProxy())
+		if !proxyOwnedByPool {
+			op.closeErr = errors.Join(op.closeErr, op.closeNativeProxy())
+		}
 		if op.cua != nil {
-			op.closeErr = errors.Join(op.closeErr, op.cua.close())
+			op.closeErr = errors.Join(op.closeErr, op.cua.closeAndPool())
 		}
 		op.closeErr = errors.Join(op.closeErr, op.closeLinux())
 		if op.closeErr == nil {
@@ -836,12 +874,13 @@ func (m *Manager) Close() error {
 	for _, op := range ops {
 		errs = append(errs, op.close())
 		// Each Operation owns only its stdio proxy; the shared service stops
-		// once below, after every proxy closed.
-		if op.cua != nil {
+		// once below, after every proxy closed. Only close op.cua if it was
+		// not already returned to the idle pool.
+		if op.cua != nil && !op.cua.isPooled() {
 			errs = append(errs, op.cua.client.close())
 		}
 	}
-	errs = append(errs, m.closeUserChrome())
+	errs = append(errs, m.closeUserChrome(), m.closeAgentBrowserSessions(), m.closeIdleCua(true), m.closeIdleLinux(true))
 	// A trusted embedding host owns its Cua service and stops it itself.
 	if !m.options.CuaEmbedded {
 		m.stopCuaGrant()
@@ -871,7 +910,7 @@ func cleanupContext() (context.Context, context.CancelFunc) {
 
 // browserTools comes from the pinned official catalog. Do not grant new tools
 // merely because a package adds one in a later release.
-var browserTools = map[string]bool{"browser_close": true, "browser_resize": true, "browser_console_messages": true, "browser_handle_dialog": true, "browser_file_upload": true, "browser_fill_form": true, "browser_press_key": true, "browser_type": true, "browser_navigate": true, "browser_navigate_back": true, "browser_network_requests": true, "browser_take_screenshot": true, "browser_snapshot": true, "browser_click": true, "browser_drag": true, "browser_hover": true, "browser_select_option": true, "browser_tabs": true, "browser_wait_for": true}
+var browserTools = map[string]bool{"browser_close": true, "browser_resize": true, "browser_console_messages": true, "browser_handle_dialog": true, "browser_file_upload": true, "browser_fill_form": true, "browser_press_key": true, "browser_type": true, "browser_navigate": true, "browser_navigate_back": true, "browser_network_requests": true, "browser_take_screenshot": true, "browser_snapshot": true, "browser_click": true, "browser_mouse_click_xy": true, "browser_drag": true, "browser_hover": true, "browser_select_option": true, "browser_tabs": true, "browser_wait_for": true}
 
 // ended reports whether the Operation has begun to close.
 func (op *operation) ended() bool {

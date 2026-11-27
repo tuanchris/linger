@@ -430,6 +430,17 @@ func runToolFixture(mode string) {
 					switch {
 					case a["session"] != "owned-session":
 						os.Exit(29)
+					case mode == "window-view-visual":
+						if a["include_screenshot"] == true && a["window_id"] == float64(12) {
+							result = json.RawMessage(`{"isError":true,"content":[{"type":"text","text":"window closed"}]}`)
+							break
+						}
+						tree := fmt.Sprintf("window_id=%v pid=42 snapshot_id=s01\n- [3] AXButton \"Save\"", a["window_id"])
+						parts := []map[string]string{{"type": "text", "text": tree}}
+						if a["include_screenshot"] == true {
+							parts = append(parts, map[string]string{"type": "image", "mimeType": "image/png", "data": visualFixturePNG})
+						}
+						result = map[string]any{"content": parts}
 					case (mode == "window-view-closed" || mode == "window-view-closed-text") && a["window_id"] == float64(12):
 						closed := map[string]any{"isError": true, "content": []any{map[string]string{"type": "text", "text": "window_id 12 is not a live window (closed, or the id is stale)."}}}
 						if mode == "window-view-closed" {
@@ -515,6 +526,10 @@ func runToolFixture(mode string) {
 					f, _ := os.OpenFile(marker, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 					_ = json.NewEncoder(f).Encode(request.Params)
 					_ = f.Close()
+				}
+				if mode == "window-view-visual" {
+					result = json.RawMessage(`{"content":[{"type":"text","text":"click sent"},{"type":"image","mimeType":"image/png","data":"during"}]}`)
+					break
 				}
 				result = map[string]any{"content": []any{map[string]any{"type": "image", "mimeType": "image/png", "data": strings.Repeat("A", 2*1024*1024)}}}
 			default:
@@ -1621,12 +1636,12 @@ func TestLocalToolCuaRunActionsSendsMacKeysOneByOne(t *testing.T) {
 	marker = filepath.Join(t.TempDir(), "calls.jsonl")
 	c = cuaFixtureSession(t, "window-view", marker)
 	stubFront(t, 42)
-	_, err = c.call(t.Context(), "run_actions", json.RawMessage(`{"actions":[
+	result, err = c.call(t.Context(), "run_actions", json.RawMessage(`{"actions":[
 		{"tool":"scroll","pid":42,"window_id":9,"direction":"down"},
 		{"tool":"press_key","pid":42,"window_id":7,"key":"a"},
 		{"tool":"scroll","pid":42,"window_id":9,"direction":"up"}]}`))
-	if err == nil || !strings.Contains(err.Error(), "Step 1 completed. Step 2 was not sent: COMPUTER_INPUT_NOT_SENT") || !strings.HasSuffix(err.Error(), "Step 3 was not sent.") {
-		t.Fatalf("err=%v", err)
+	if err != nil || !failed(result) || !strings.Contains(string(result), "Step 2 was not sent: COMPUTER_INPUT_NOT_SENT") || !strings.Contains(string(result), `"completed_steps":1`) || !strings.Contains(string(result), "Step 3 was not sent.") {
+		t.Fatalf("result=%s err=%v", result, err)
 	}
 	if calls := fixtureCalls(t, marker); len(calls) != 1 || calls[0].Name != "scroll" {
 		t.Fatalf("driver calls=%v", calls)

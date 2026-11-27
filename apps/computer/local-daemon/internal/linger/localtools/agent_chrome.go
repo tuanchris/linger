@@ -420,7 +420,7 @@ var agentChromeRecheck = 30 * time.Second
 // goes to that window.
 func (c *cuaSession) isAgentChrome(ctx context.Context, pid, window any) (bool, error) {
 	number, ok := pid.(float64)
-	if !ok || runtime.GOOS != "darwin" {
+	if !ok || (runtime.GOOS != "darwin" && runtime.GOOS != "windows") {
 		return false, nil
 	}
 	m := c.op.manager
@@ -430,6 +430,9 @@ func (c *cuaSession) isAgentChrome(ctx context.Context, pid, window any) (bool, 
 	if shared, ok := m.sharedWindowOf(int(number)); ok {
 		id, named := window.(float64)
 		return !named || slices.Contains(shared.Windows, id), nil
+	}
+	if runtime.GOOS != "darwin" {
+		return false, nil
 	}
 	if known > 0 && known == int(number) && time.Since(checked) < agentChromeRecheck {
 		return true, nil
@@ -531,14 +534,7 @@ func stopAgentChrome(ctx context.Context, directory string, pid int) (int, error
 // time, until that Operation ends: two tasks in one window would click into
 // each other's tab, and a task closes or reuses only the tab it opened.
 func (c *cuaSession) claimAgentChrome() error {
-	m := c.op.manager
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if owner := m.agentChromeOwner; owner != nil && owner != c.op && !owner.ended() {
-		return fmt.Errorf("COMPUTER_BUSY: another task is using the Computer's own browser until it ends; nothing was sent. Tell the user and try again later: %w", errNotSent)
-	}
-	m.agentChromeOwner = c.op
-	return nil
+	return c.op.claimAgentChrome()
 }
 
 // agentChromeKeys sends keys without an element to the Computer's own browser

@@ -1,0 +1,286 @@
+package localtools
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// windowsAgentBrowser describes one installed Windows browser usable for
+// humanlike-browse without remote debugging (no CDP port).
+type windowsAgentBrowser struct {
+	Key        string
+	Name       string
+	Executable string
+	UserData   string
+	Chromium   bool
+	AppTokens  []string
+}
+
+// windowsAgentBrowserLaunch spawns executable with args without inheriting
+// stdio or waiting for the GUI browser to exit; replaced in unit tests.
+var windowsAgentBrowserLaunch = func(executable string, args []string, env []string) error {
+	cmd := exec.Command(executable, args...)
+	cmd.Env = env
+	return cmd.Start()
+}
+
+// windowsAgentBrowserWait bounds how long a new Windows browser window may
+// take to appear in list_windows.
+var windowsAgentBrowserWait = 20 * time.Second
+
+func windowsFirefoxCandidates(env []string) []string {
+	var paths []string
+	for _, root := range []string{"PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432", "LOCALAPPDATA"} {
+		if base := environmentValue(env, root); base != "" {
+			paths = append(paths, filepath.Join(base, "Mozilla Firefox", "firefox.exe"))
+		}
+	}
+	return paths
+}
+
+func windowsBrowserCandidates(env []string, defaultProgID string) []windowsAgentBrowser {
+	chromePaths, edgePaths := BrowserCandidates("windows", env)
+	localAppData := environmentValue(env, "LOCALAPPDATA")
+	chrome := windowsAgentBrowser{
+		Key:        "windows.chrome",
+		Name:       "Chrome",
+		Executable: firstFile(chromePaths),
+		UserData:   filepath.Join(localAppData, "Google", "Chrome", "User Data"),
+		Chromium:   true,
+		AppTokens:  []string{"chrome", "google chrome"},
+	}
+	edge := windowsAgentBrowser{
+		Key:        "windows.edge",
+		Name:       "Edge",
+		Executable: firstFile(edgePaths),
+		UserData:   filepath.Join(localAppData, "Microsoft", "Edge", "User Data"),
+		Chromium:   true,
+		AppTokens:  []string{"msedge", "edge", "microsoft edge"},
+	}
+	firefox := windowsAgentBrowser{
+		Key:        "windows.firefox",
+		Name:       "Firefox",
+		Executable: firstFile(windowsFirefoxCandidates(env)),
+		Chromium:   false,
+		AppTokens:  []string{"firefox", "mozilla firefox"},
+	}
+	prog := strings.ToLower(strings.TrimSpace(defaultProgID))
+	switch {
+	case strings.HasPrefix(prog, "msedge"):
+		return []windowsAgentBrowser{edge, chrome, firefox}
+	case strings.HasPrefix(prog, "firefox"):
+		return []windowsAgentBrowser{firefox, chrome, edge}
+	default:
+		return []windowsAgentBrowser{chrome, edge, firefox}
+	}
+}
+
+func normalizeWindowsBrowserSelector(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "auto":
+		return ""
+	case "chrome", "google chrome", "chrome.exe", "com.google.chrome":
+		return "windows.chrome"
+	case "edge", "msedge", "msedge.exe", "microsoft edge", "com.microsoft.edgemac":
+		return "windows.edge"
+	case "firefox", "firefox.exe", "mozilla firefox", "org.mozilla.firefox":
+		return "windows.firefox"
+	default:
+		return "unknown:" + strings.TrimSpace(raw)
+	}
+}
+
+func pickWindowsAgentBrowser(selector string, env []string, defaultProgID string) (windowsAgentBrowser, error) {
+	want := normalizeWindowsBrowserSelector(selector)
+	if strings.HasPrefix(want, "unknown:") {
+		return windowsAgentBrowser{}, errors.New("launch_app agent_browser on Windows accepts chrome, edge, firefox (or bundle_id com.google.Chrome, com.microsoft.edgemac, org.mozilla.firefox), or none to use the default installed browser")
+	}
+	candidates := windowsBrowserCandidates(env, defaultProgID)
+	for _, b := range candidates {
+		if want != "" && b.Key != want {
+			continue
+		}
+		if b.Executable != "" {
+			return b, nil
+		}
+		if want != "" {
+			return windowsAgentBrowser{}, fmt.Errorf("COMPUTER_BROWSER_UNAVAILABLE: %s is not installed on this Windows machine", b.Name)
+		}
+	}
+	return windowsAgentBrowser{}, errors.New("COMPUTER_BROWSER_UNAVAILABLE: none of Google Chrome, Microsoft Edge or Firefox was found; ask the user to install one of them")
+}
+
+func windowsBrowserLastUsedProfile(userDataDir string) string {
+	if userDataDir == "" {
+		return "Default"
+	}
+	var state struct {
+		Profile struct {
+			LastUsed string `json:"last_used"`
+		} `json:"profile"`
+	}
+	data, err := os.ReadFile(filepath.Join(userDataDir, "Local State"))
+	if err == nil && json.Unmarshal(data, &state) == nil && chromeProfilePattern.MatchString(state.Profile.LastUsed) {
+		return state.Profile.LastUsed
+	}
+	return "Default"
+}
+
+// windowsAgentBrowserArgs builds command-line arguments that open a clean new
+// window in the user's everyday browser with NO remote debugging port.
+func windowsAgentBrowserArgs(b windowsAgentBrowser, profile string, url string) []string {
+	if !b.Chromium {
+		return []string{"--new-window", url}
+	}
+	args := []string{"--disable-backgrounding-occluded-windows"}
+	if profile != "" {
+		args = append(args, "--profile-directory="+profile)
+	}
+	return append(args, "--new-window", url)
+}
+
+func windowsMatchesBrowser(w listedWindowWithPID, b windowsAgentBrowser) bool {
+	hay := strings.ToLower(w.AppName + " " + w.App + " " + w.Title)
+	for _, token := range b.AppTokens {
+		if strings.Contains(hay, token) {
+			return true
+		}
+	}
+	return false
+}
+
+// launchWindowsAgentBrowser opens one site's home page in a new window of the
+// user's everyday Chrome, Edge, or Firefox on Windows with no CDP debugging
+// port, claims the window for this Operation, and routes subsequent inputs to
+// that window through the shared anti-bot pacing and blocker guardrails.
+func (c *cuaSession) launchWindowsAgentBrowser(ctx context.Context, selector string, urls []string) (json.RawMessage, error) {
+	if len(urls) != 1 {
+		return nil, fmt.Errorf("launch_app agent_browser opens one site at a time; call it once for each site: %w", errNotSent)
+	}
+	site := siteOf(urls[0])
+	if site == "" {
+		return nil, fmt.Errorf("launch_app agent_browser requires an http:// or https:// home page URL: %w", errNotSent)
+	}
+	if err := homePage(urls[0]); err != nil {
+		return nil, err
+	}
+	b, err := pickWindowsAgentBrowser(selector, c.op.manager.env, windowsDefaultBrowserProgID())
+	if err != nil {
+		return nil, err
+	}
+	if err := c.op.manager.coolingSite([]string{site}); err != nil {
+		return nil, err
+	}
+	if err := c.op.claimAgentChrome(); err != nil {
+		return nil, err
+	}
+	c.op.mu.Lock()
+	c.op.addChromeSites([]string{site})
+	c.op.mu.Unlock()
+	if _, err := c.op.paceAgentChrome(ctx, 0); err != nil {
+		return nil, err
+	}
+
+	beforeList, err := c.listAllWindows(ctx)
+	if err != nil {
+		return nil, err
+	}
+	before := make(map[float64]bool, len(beforeList))
+	for _, w := range beforeList {
+		before[w.WindowID] = true
+	}
+
+	profile := ""
+	if b.Chromium {
+		profile = windowsBrowserLastUsedProfile(b.UserData)
+	}
+	args := windowsAgentBrowserArgs(b, profile, urls[0])
+	if err := windowsAgentBrowserLaunch(b.Executable, args, c.op.manager.env); err != nil {
+		return nil, fmt.Errorf("launch_app: start %s: %w", b.Name, err)
+	}
+
+	window, err := c.waitWindowsAgentBrowserWindow(ctx, b, before, site)
+	if err != nil {
+		return nil, err
+	}
+	c.op.manager.setSharedWindow(b.Key, int(window.PID), window.WindowID)
+	c.holdAgentChromeWindow(int(window.PID), window.WindowID, 1, window.Title)
+
+	note := "This is the Computer's own window in the user's everyday " + b.Name + " on Windows, with the user's sign-ins and no remote debugging port; work only in this window via ui.window(pid, window_id). Every input stays in the background without moving the user's pointer or stealing focus. Use v.type(role, name, text) or ui.computer.set_value for fields and v.click(role, name) for links and buttons; never use double_click or right_click in Chromium/Edge. For long lists in background Chromium/Edge, use get_window_state({pid, window_id, query}), scroll with a scrollable container's element_token, PageDown when accepted, or page pagination links. Call ui.computer.report_blocker({kind, url}) at once on any captcha, verification, sign-in wall, or rate limit."
+	text := fmt.Sprintf("Opened %s in a new window of the user's %s (pid %d), window %q [window_id: %v].\n%s", urls[0], b.Name, int(window.PID), window.Title, window.WindowID, note)
+	return json.Marshal(map[string]any{
+		"content": []any{map[string]string{"type": "text", "text": text}},
+		"structuredContent": map[string]any{
+			"browser": b.Name,
+			"pid":     int(window.PID),
+			"windows": []map[string]any{{"window_id": window.WindowID, "title": window.Title, "on_screen": window.IsOnScreen}},
+			"tabs":    1,
+			"note":    note,
+		},
+	})
+}
+
+type listedWindowWithPID struct {
+	listedWindow
+	PID float64 `json:"pid"`
+	App string  `json:"app"`
+}
+
+func (c *cuaSession) listAllWindows(ctx context.Context) ([]listedWindowWithPID, error) {
+	read, err := c.client.request(ctx, "tools/call", map[string]any{"name": "list_windows", "arguments": map[string]any{}})
+	if err != nil {
+		return nil, err
+	}
+	var listed struct {
+		Structured struct {
+			Windows []listedWindowWithPID `json:"windows"`
+		} `json:"structuredContent"`
+	}
+	if err := json.Unmarshal(read, &listed); err != nil {
+		return nil, err
+	}
+	return listed.Structured.Windows, nil
+}
+
+func (c *cuaSession) waitWindowsAgentBrowserWindow(ctx context.Context, b windowsAgentBrowser, before map[float64]bool, site string) (listedWindowWithPID, error) {
+	deadline := time.Now().Add(windowsAgentBrowserWait)
+	for {
+		windows, err := c.listAllWindows(ctx)
+		if err != nil {
+			return listedWindowWithPID{}, err
+		}
+		var fresh []listedWindowWithPID
+		for _, w := range windows {
+			if before[w.WindowID] || w.WindowID <= 0 || w.PID <= 0 {
+				continue
+			}
+			if windowsMatchesBrowser(w, b) {
+				fresh = append(fresh, w)
+			}
+		}
+		if len(fresh) == 1 {
+			return fresh[0], nil
+		}
+		if len(fresh) > 1 {
+			for _, w := range fresh {
+				if strings.Contains(strings.ToLower(w.Title), strings.ToLower(site)) {
+					return w, nil
+				}
+			}
+			return fresh[len(fresh)-1], nil
+		}
+		if time.Now().After(deadline) {
+			return listedWindowWithPID{}, fmt.Errorf("launch_app: %s did not show a readable new window for %s within %s", b.Name, site, windowsAgentBrowserWait)
+		}
+		if err := sleepContext(ctx, 200*time.Millisecond); err != nil {
+			return listedWindowWithPID{}, err
+		}
+	}
+}

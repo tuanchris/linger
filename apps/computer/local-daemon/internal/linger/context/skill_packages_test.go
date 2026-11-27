@@ -231,3 +231,94 @@ func twoSkillPackages(t *testing.T) (map[string][]byte, []Skill) {
 	}
 	return archives, skills
 }
+
+func TestParseSkillPlatforms(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+		want    []string
+	}{
+		{
+			name:    "none",
+			content: "---\nname: demo\ndescription: Demo.\n---\nBody\n",
+			want:    nil,
+		},
+		{
+			name:    "top-level block list",
+			content: "---\nname: demo\nplatforms:\n  - darwin\n  - Windows\n---\nBody\n",
+			want:    []string{"darwin", "windows"},
+		},
+		{
+			name:    "inline array with aliases",
+			content: "---\nname: demo\nplatforms: [macOS, win32, linux]\n---\nBody\n",
+			want:    []string{"darwin", "windows", "linux"},
+		},
+		{
+			name:    "metadata nested platforms",
+			content: "---\nname: demo\nmetadata:\n  platforms:\n    - linux\n    - darwin\n---\nBody\n",
+			want:    []string{"linux", "darwin"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := parseSkillPlatforms([]byte(tc.content))
+			if strings.Join(got, ",") != strings.Join(tc.want, ",") {
+				t.Fatalf("parseSkillPlatforms() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestEnsureFiltersSkillPackagesByHostOS(t *testing.T) {
+	build := func(name, frontmatter string) ([]byte, Skill) {
+		archive := skillArchive(t, []zipEntry{{name: "SKILL.md", body: frontmatter + "\n# " + name + "\n"}})
+		files, err := extractSkillPackage(archive, filepath.Join(t.TempDir(), "files"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return archive, Skill{PackageName: name, ManifestID: "manifest_" + name, PackageSHA256: skillPackageDigest(files)}
+	}
+	anyZip, anySkill := build("universal", "---\nname: universal\ndescription: All OS.\n---")
+	macZip, macSkill := build("mac-only", "---\nname: mac-only\ndescription: Mac.\nplatforms:\n  - darwin\n---")
+	winZip, winSkill := build("win-only", "---\nname: win-only\ndescription: Win.\nmetadata:\n  platforms: [windows]\n---")
+	archives := map[string][]byte{
+		anySkill.ManifestID: anyZip,
+		macSkill.ManifestID: macZip,
+		winSkill.ManifestID: winZip,
+	}
+	allSkills := []Skill{anySkill, macSkill, winSkill}
+
+	for _, tc := range []struct {
+		goos string
+		want []string
+	}{
+		{goos: "darwin", want: []string{"universal", "mac-only"}},
+		{goos: "windows", want: []string{"universal", "win-only"}},
+		{goos: "linux", want: []string{"universal"}},
+	} {
+		t.Run(tc.goos, func(t *testing.T) {
+			content := newTestContent(t)
+			store := openTestStore(t)
+			store.goos = tc.goos
+			source := ContentSource{
+				ContentURL: content.url(),
+				FetchSkillPackage: func(_ context.Context, manifestID string) (io.ReadCloser, error) {
+					data, ok := archives[manifestID]
+					if !ok {
+						return nil, ErrSkillPackageUnavailable
+					}
+					return io.NopCloser(bytes.NewReader(data)), nil
+				},
+			}
+			digest := content.publish(t, "ctx-"+tc.goos, "runtime-1", nil, nil, allSkills)
+			record, err := store.Ensure(t.Context(), testRequest("ctx-"+tc.goos, digest), source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := authorizedClaudeSkillNames(record.View.Mappings)
+			if strings.Join(got, ",") != strings.Join(tc.want, ",") {
+				t.Fatalf("goos=%s skills=%v, want %v", tc.goos, got, tc.want)
+			}
+		})
+	}
+}

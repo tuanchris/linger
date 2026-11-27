@@ -194,8 +194,12 @@ func (r *Runtime) Exec(hardCtx, schedulingCtx context.Context, code string) (res
 	stopScheduling := context.AfterFunc(schedulingCtx, func() { r.invalidate(c) })
 	defer stopHard()
 	defer stopScheduling()
+	cleanScriptError := false
 	defer func() {
 		if err != nil {
+			if cleanScriptError && executionCause(hard, schedulingCtx) == nil && r.hotReset(hard, c) {
+				return
+			}
 			r.invalidate(c)
 			if closeErr := r.reap(c); closeErr != nil {
 				err = errors.Join(err, closeErr)
@@ -270,6 +274,7 @@ func (r *Runtime) Exec(hardCtx, schedulingCtx context.Context, code string) (res
 				if outputWithin(msg.Output, r.opts.Limits.MaxOutputBytes) {
 					result.Output = msg.Output
 				}
+				cleanScriptError = true
 				return result, fmt.Errorf("UI script failed: %s", msg.Error)
 			}
 			if len(msg.Value) == 0 || !json.Valid(msg.Value) {
@@ -325,6 +330,7 @@ func (r *Runtime) Reset(ctx context.Context) error {
 	defer func() { <-r.slot }()
 	r.mu.Lock()
 	c := r.child
+	valid := c != nil && !c.invalid
 	r.mu.Unlock()
 	if c == nil {
 		r.mu.Lock()
@@ -332,8 +338,51 @@ func (r *Runtime) Reset(ctx context.Context) error {
 		r.mu.Unlock()
 		return nil
 	}
+	if valid && r.hotReset(ctx, c) {
+		return nil
+	}
 	r.invalidate(c)
 	return r.reapContext(ctx, c)
+}
+
+// hotReset disposes and recreates the QuickJS guest VM inside the existing
+// Node process, reusing the pre-compiled WASM module and bumping generation.
+// Returns false on any error or timeout so the caller falls back to killing
+// and reaping the child process.
+func (r *Runtime) hotReset(ctx context.Context, c *child) bool {
+	if c == nil || ctx.Err() != nil {
+		return false
+	}
+	r.mu.Lock()
+	usable := r.child == c && !c.invalid && !r.closed && r.life.Err() == nil
+	r.mu.Unlock()
+	if !usable {
+		return false
+	}
+	resetCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := c.send(resetCtx, map[string]any{"type": "reset"}, r.opts.Limits.MaxProtocolBytes); err != nil {
+		return false
+	}
+	select {
+	case msg := <-c.messages:
+		if msg.Type != "reset_ok" {
+			return false
+		}
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.child != c || c.invalid || r.closed {
+			return false
+		}
+		r.generation++
+		return true
+	case <-c.readError:
+		return false
+	case <-c.exited:
+		return false
+	case <-resetCtx.Done():
+		return false
+	}
 }
 
 // Close revokes the lifetime, stops the guest, and waits for the execution and

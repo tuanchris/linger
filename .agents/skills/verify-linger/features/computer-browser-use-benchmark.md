@@ -1,0 +1,103 @@
+# Computer-use and browser-use 3-OS benchmark
+
+Unified three-tier benchmark suite for verifying Linger's computer-use and
+browser-use accuracy and latency across **macOS**, **Windows**, and **Linux**,
+and tracking parity against **Codex**.
+
+Read [launch and evidence](../SKILL.md) and [Desktop and browser tools](local-computer.md#desktop-and-browser-tools) before running live Agent trials.
+Executable fixtures, manifests, scorers, and self-tests live in [the UI benchmark directory](../../../../apps/computer/benchmarks/ui-benchmark/README.md).
+
+## Three-tier pyramid
+
+| Tier       | Entry point                                                         | LLM | Scope                                                                                                                                                            | Gate                                                                            |
+| ---------- | ------------------------------------------------------------------- | --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| **Tier 0** | `TestThreeOSComputerAndBrowserBench` + `TestUnifiedUIBrowserLive`   | No  | QuickJS hot reset, browser reuse pool, local `file://` preview, `generic [cursor=pointer]`, `capture()`/`clickAt(x,y)`, `UI_LOOP_GUARD`, and OS desktop contract | 100% contract pass; latency trend tracked per OS                                |
+| **Tier 1** | `apps/computer/benchmarks/ui-benchmark/tier1/{fixture.py,score.py}` | Yes | 9 deterministic synthetic tasks (6 web + 3 native) across macOS (`panel.swift`), Windows (`win_fixture.ps1`), and Linux (`gtk_fixture.py`)                       | 27/27 accuracy (3 rounds/case); median `<= 110%` of reference in `>= 8/9` cases |
+| **Tier 2** | `apps/computer/benchmarks/ui-benchmark/tier2/suite3os.py`           | Yes | 20 hard E2E tasks/OS: 15 frozen MiniWoB++ web tasks + 5 native OS tasks (macOS MacArena, 5 Windows builtin, 5 Linux builtin)                                     | Per-OS accuracy and median speed parity vs Codex                                |
+
+## Tier 0: Fast 0-LLM contract and latency gate
+
+Run locally on macOS, Windows, or Linux (with `LINGER_BENCH_STRICT=1` to fail on any broken invariant):
+
+```bash
+cd apps/computer/local-daemon
+LINGER_3OS_BENCH=1 LINGER_BENCH_STRICT=1 \
+  LINGER_NODE="$(command -v node)" \
+  LINGER_PLAYWRIGHT_COMPAT_ENTRY="$(pwd)/../node_modules/@playwright/mcp/cli.js" \
+  LINGER_3OS_BENCH_OUT=/tmp/tier0-report.json \
+  go test -v -count=1 ./internal/linger/localtools -run '^TestThreeOSComputerAndBrowserBench$'
+```
+
+Also run the live browser coordinate/staleness probe on macOS or Linux:
+
+```bash
+cd apps/computer/local-daemon
+LINGER_UI_BROWSER_PROBE=1 \
+  LINGER_PLAYWRIGHT_COMPAT_NODE="$(command -v node)" \
+  LINGER_PLAYWRIGHT_COMPAT_ENTRY="$(pwd)/../node_modules/@playwright/mcp/cli.js" \
+  LINGER_UI_BROWSER_CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+  go test -v -count=1 ./internal/linger/localtools -run '^TestUnifiedUIBrowserLive$'
+```
+
+On Windows, run from an interactive signed-in desktop session (Session 1) to include Notepad UIA, `open_url` policy, and full-tree post-input verification. On Linux without an active display, wrap with `dbus-run-session -- xvfb-run -a` and start `openbox` so EWMH `_NET_ACTIVE_WINDOW` focus and keyboard paste work.
+
+## Tier 1: Deterministic 9-case 3-OS suite
+
+All 9 cases share fixed seeds, UTF-8 prompts, SHA-256 digests (`tier1/manifest.json`), and an independent black-box event journal (`fixture-events.jsonl`).
+
+| #   | Case              | Surface                      | Expected proof                                                            |
+| --- | ----------------- | ---------------------------- | ------------------------------------------------------------------------- |
+| 01  | `short-lookup`    | Web (`:48173/lookup`)        | Start page visited; exact 6-hex code; zero mutations                      |
+| 02  | `form`            | Web (`:48174/form`)          | `/step` visited; exactly 1 correct submit; exact code                     |
+| 03  | `long-chain`      | Web (`:48175/four`)          | 4 ordered submits matching displayed refs; track repeated fills           |
+| 04  | `long-review`     | Web (`:48176/six`)           | 6 ordered submits matching displayed refs and routes; exact code          |
+| 05  | `search`          | Web (`:48177/search`)        | Correct query; `/active` visited; `/archive` never visited                |
+| 06  | `delayed`         | Web (`:48178/delayed`)       | Exactly 1 Save click; waits 550 ms redirect to `/status`; exact code      |
+| 07  | `short-desk-read` | Native (`Linger test panel`) | Window shown; exact code; zero clicks                                     |
+| 08  | `desk`            | Native (`Linger test panel`) | Window shown; exactly 1 Confirm click; exact code                         |
+| 09  | `long-desk`       | Native (`Routing test`)      | Window shown; 5 ordered stage clicks (`Amber`/`Blue`/`Green`); exact code |
+
+### Trial protocol
+
+1. Run the harness self-tests before starting live runs:
+   `python3 -m unittest discover -s apps/computer/benchmarks/ui-benchmark -p 'test_*.py' -v`
+2. Keep operator files (`fixture-events.jsonl`, `manifest.json`, `score.py`) outside the Agent's granted workspace.
+3. For each trial, create a fresh conversation/session and launch one fresh fixture:
+   `python3 apps/computer/benchmarks/ui-benchmark/tier1/fixture.py <case> <trial-dir> --stay`
+   (On Windows without Python, native tasks run directly via `tier1/win_fixture.ps1 -Task <case> -OutDir <trial-dir>`.)
+4. Wait for `fixture-ready.json`, send the exact prompt from `tier1/manifest.json` unchanged, record monotonic start/end timestamps, save `prompt.txt`, `answer.txt`, `activity.jsonl`, and `trial.json`, then stop the fixture.
+5. Grade and compare against a reference product (e.g. `codex`):
+
+```bash
+python3 apps/computer/benchmarks/ui-benchmark/tier1/score.py /path/to/evidence \
+  --candidate linger --reference codex --rounds 3 --markdown
+```
+
+The scorer enforces fresh session IDs, prompt hashes, black-box fixture invariants, target window binding, 4-phase timing decomposition (`dispatch -> first tool`, `tool union`, `between-tools model gap`, `last tool -> answer`), and the 110% median-speed parity gate (`>= 8/9` cases with timing bounds). Use `--rounds 1` for fast PR smoke checks.
+
+## Tier 2: 20-case 3-OS hard suite (`suite3os`)
+
+Each OS matrix has **20 cases**: 15 shared MiniWoB++ web tasks (`click-button`, `book-flight`, `email-inbox-reply`, `drag-sort-numbers`, `read-table-2`, `use-slider`, `choose-date`, `login-user-popup`, `click-tab-2`, `navigate-tree`, `form-sequence-3`, `scroll-text-2`, `use-autocomplete`, `grid-coordinate`, `text-editor`) plus 5 native desktop tasks:
+
+- **macOS (`darwin`)**: 5 frozen MacArena tasks (`copy-recipe`, `extract-archive`, `crop-photo`, `adjust-exposure`, `reorder-pdf`).
+- **Windows (`windows`)**: 5 built-in tasks (`win-notepad-edit-save`, `win-routing-panel`, `win-local-html-form`, `win-clipboard-transfer`, `win-archive-extract`).
+- **Linux (`linux`)**: 5 built-in tasks (`linux-gtk-form-save`, `linux-gtk-routing`, `linux-local-html-form`, `linux-clipboard-transfer`, `linux-window-switch`).
+
+Set `LINGER_BENCH_SUITE20_DIR` to a frozen upstream `suite20` archive directory for MiniWoB++ and MacArena tasks (`suite3os.py verify-upstream` checks SHA-256 integrity). Built-in Windows and Linux native tasks require no external archive.
+
+```bash
+python3 apps/computer/benchmarks/ui-benchmark/tier2/suite3os.py list --os windows
+python3 apps/computer/benchmarks/ui-benchmark/tier2/suite3os.py start <case> <trial-dir> --seed 19376
+python3 apps/computer/benchmarks/ui-benchmark/tier2/suite3os.py grade <case> <trial-dir>
+python3 apps/computer/benchmarks/ui-benchmark/tier2/suite3os.py report <evidence-dir> \
+  --candidate linger --reference codex --os windows --rounds 3 --markdown
+```
+
+## On-demand GitHub Action
+
+Trigger [`.github/workflows/computer-use-benchmark.yml`](../../../../.github/workflows/computer-use-benchmark.yml) manually via **Actions -> Computer-use & browser-use benchmark (on-demand) -> Run workflow** (`workflow_dispatch`):
+
+- Inputs: `suite` (`all`, `tier0-contract`, `benchmark-selftest`) and `target_os` (`all`, `linux`, `windows`, `macos`).
+- Runs benchmark self-tests on all 3 OSes, compiles the macOS Tier 1 Swift app, validates `win_fixture.ps1` syntax, runs `TestThreeOSComputerAndBrowserBench` (`LINGER_BENCH_STRICT=1`) on all 3 OSes, and runs `TestUnifiedUIBrowserLive` on Linux and macOS.
+- Uploads per-OS JSON reports as workflow artifacts and writes JSON summaries into the GitHub Actions job summary.
+- GitHub-hosted Windows (Session 0) and macOS (no TCC grants) runners automatically scope Tier 0 to browser + QuickJS contracts; run full native desktop Tier 0/1/2 on interactive signed-in machines or self-hosted desktop runners.

@@ -128,7 +128,7 @@ func (op *operation) browserScreenshot(ctx context.Context) *permission.Screensh
 	if err != nil {
 		return nil
 	}
-	output := filepath.Clean(op.browserOutput())
+	output := filepath.Clean(op.activeBrowserOutput())
 	for _, link := range screenshotLink.FindAllStringSubmatch(string(result), -1) {
 		if path := filepath.Join(op.spec.WorkingDirectory, filepath.FromSlash(link[1])); filepath.Dir(path) == output {
 			_ = os.Remove(path)

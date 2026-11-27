@@ -815,8 +815,13 @@ QuickJS compiled to WebAssembly. A separate engine compiles the script. The
 execution engine has no filesystem, network, process or module loader, and it
 rejects dynamic code evaluation. The Daemon limits memory, runtime, call count
 and output. Only the explicit `state` object is intended to persist between
-calls within one Operation. An uncaught script error resets `state`, so a
-script catches the failures it expects. `ui_reset` discards this state and image handles.
+calls within one Operation. An uncaught script error resets `state` by
+disposing and recreating the QuickJS guest VM in-process (reusing the compiled
+WASM module and bumping `generation`); timeouts, cancellations, fatal errors,
+and RSS breaches terminate and replace the Node child. `ui_reset` discards
+`state` and image handles without clearing unknown action records or the
+`UI_LOOP_GUARD` streak, which warns on a second identical failing script+error
+and blocks a third identical retry before dispatch.
 Applications and action records survive a reset. An unknown write outcome
 blocks further writes to its driver in this Operation. Every `ui_exec` and
 `ui_reset` result lists the Operation's unknown actions. Retained images share
@@ -824,10 +829,12 @@ a 12 MiB budget; once it is spent, an action returns a text note in place of
 its image until `ui_reset`, so a completed action never reports an error.
 
 Use `await ui.page(url)` for a managed browser and `ui.window(pid, window_id)`
-for a macOS window. Use `ui.computer.list_windows({app: appName})` to discover
+for a macOS or Windows window. Use `ui.computer.list_windows({app: appName})` to discover
 a named window and check its title. `await ui.page(url)` navigates and returns
-the observation itself; `await ui.window(pid, window_id).observe()` and
-`await view.observe()` return the visible text and actions. Call `view.click(role, name)` on that observation and use its
+the observation itself (supporting `text`, `observe()`, `click`, `type`, `select`,
+`fill`, and `screenshot()`); `await ui.window(pid, window_id).observe()` and
+`await view.observe()` return the visible text and actions (`text`, `observe(opts?)`,
+`click`, `type`, `press`, `hotkey`, and `screenshot()`). Call `view.click(role, name)` on that observation and use its
 returned view for the next step. A newer driver call in the same namespace
 expires the previous observation. In a browser, `view.fill(fields)` resolves
 all named fields against one observation before sending the driver call. If an
@@ -839,6 +846,45 @@ returns an observation holding screenshots delivers those screenshots too. A
 result with an image part carries no `structuredContent`, because Codex shows
 the model `structuredContent` in place of `content` and would drop the image;
 its last text part is the same summary.
+
+For a browser row `generic [ref=...] [cursor=pointer]: text`, use
+`view.click('generic', exactVisibleText)`. The role and visible text must
+match exactly one control.
+
+For coordinate input, capture a PNG CSS-pixel viewport and save its token:
+`const f = await view.capture(); state.viewport = f._meta.viewportObservation; return f`.
+Returning the image or selecting it with `ui.emit` authorizes a single click
+once the successful reply includes the image. Text snapshots, discarded
+images, element or full-page screenshots, and device-pixel screenshots cannot
+authorize a click. In the next call use
+`const v = await ui.page({viewportObservation: state.viewport}); return await v.clickAt(x, y, {visual: 'always'})`.
+Coordinates are nonnegative integers from the viewport's top-left corner.
+The raw `ui.browser.mouse_click_xy({x, y, expectedObservation})` uses the same
+guard. The driver checks a clipped 17-by-17 CSS-pixel area against the
+delivered PNG. Window scrolling, viewport changes, or a changed scroll
+offset in a container covering the point require a fresh capture.
+Unrelated animation and sidebar scrolling can continue. Coordinate input
+inside embedded frames is unavailable. Use a control reference there.
+A confirmed click whose readback fails retains its receipt. An unknown
+outcome blocks further writes. Never replay either click.
+
+On macOS, `return await view.click(role, name, {visual: 'always'})` returns
+the screenshot from the existing post-click read of that process and window.
+`ui.emit(view)` or emitting its image handle also delivers the frame.
+`if_changed` compares with the last visual click frame included in a previous
+`ui_exec` response. It compares the pixels at the resolution supplied by the
+driver, which may resize the capture before returning it. A different target
+or image size starts a new baseline. Identical pixels produce
+`visual_status: "unchanged"` and the click receipt. Reading only the text,
+discarding a frame, or exceeding an image budget does not establish a new
+baseline. After `ui_reset`, the first selected frame is delivered again.
+
+On Windows, the driver may substitute a desktop crop when window capture
+fails. Its occlusion check cannot establish the image source. Both visual
+modes therefore request only the target window's text and return the click
+receipt with `visual_status: "unavailable"`. On macOS, a missing post-click
+frame also returns this status. Read the window again to check the effect.
+Ordinary window reads and clicks keep their existing screenshot behavior.
 
 The public tool allows ten minutes. The default script budget is 165 seconds,
 with up to nine minutes per call. Nested calls reserve time to return their
@@ -1050,7 +1096,15 @@ every tool description and the model's tool listing would be truncated.
 When the default browser is not Chrome, the local browser uses a separate Agent
 profile directory, stored under `computer-tools/browser-profiles/` in the state
 directory. That profile runs in Google Chrome, or on macOS and Windows in
-Microsoft Edge when Chrome is not installed. With neither, a browser call fails
+Microsoft Edge when Chrome is not installed. On Linux, Chromium starts with
+`--password-store=basic` so GNOME keyring prompts do not block automated runs.
+Healthy Playwright MCP and CDP proxy pairs for an Agent's dedicated browser are
+reused across Operations while idle (10 minutes). For `browser_navigate` calls
+targeting a `file://` URL strictly inside the Operation's `WorkingDirectory`,
+the Daemon serves the workspace over an Operation-scoped loopback HTTP preview
+server (`127.0.0.1:0` with a random token prefix and realpath containment) and
+rewrites the URL, while rejecting out-of-workspace `file://` URLs with
+`FILE_URL_OUTSIDE_WORKSPACE`. With neither browser installed, a browser call fails
 with `BROWSER_UNAVAILABLE` before anything runs, which Live reports as
 `browser_unavailable`. Cua can observe the native Chrome window that Playwright connects to.
 
@@ -1170,10 +1224,16 @@ call returns `COMPUTER_DRIVER_RESTARTED`, and the next call starts a new service
 and session. A normal exit closes the Chrome the Computer started itself.
 
 Windows uses the bundled `cua/cua-driver.exe` (Cua 0.35.4); the release manifest's
-`cua_entry` points to it, and the installer refuses a bundle without it. Each
-Operation starts its own `cua-driver.exe mcp --direct`. Only that driver enters
-the Operation's Job Object; applications started by `launch_app` belong to the
-user and stay after the task. The Daemon must run in the signed-in user's desktop
+`cua_entry` points to it, and the installer refuses a bundle without it. Cleanly
+drained `cua-driver` clients are pooled across Operations while idle (5 minutes)
+to avoid repeated cold starts; only the driver enters its Job Object, so
+applications started by `launch_app` or `open_url` belong to the user and stay
+after the task. Windows `get_window_state` reads default to text-first (with
+degraded retry and screenshot fallback), post-input readbacks return the full
+accessibility tree, and `CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS=0` avoids double
+waiting. `open_url` validates `http(s)://` URLs or non-executable `file://` URLs
+inside the workspace or user home and opens them via `ShellExecuteW`. The Daemon
+must run in the signed-in user's desktop
 session: session 0 returns `COMPUTER_SESSION_NONINTERACTIVE`, the lock screen and
 secure desktop return `COMPUTER_DESKTOP_LOCKED` without sending input, and an
 unavailable UI Automation returns `COMPUTER_PERMISSION_REQUIRED` without
@@ -1200,7 +1260,26 @@ activating it and orders it right below the window in front, so the user's
 foreground window and keyboard focus stay unchanged and background input then
 reaches it. An input to a window the Daemon just restored is not sent: the
 element positions of the earlier read belonged to the minimized window, so the
-Agent reads the window again first. Windows Operations get `WindowsToolGuide`.
+On macOS, Windows, and Linux, `launch_app` with `agent_browser: true` opens one
+site's home page in the user's browser without a remote debugging port (Chrome,
+Edge, Firefox, or Safari on macOS; Chrome, Edge, or Firefox on Windows; Chrome,
+Chromium, or Firefox on Linux — suited for unattended/Xvfb displays) and routes
+subsequent inputs through the shared pacing, budget (`300`/task, `1500`/day),
+site-lock, and `report_blocker` (60-minute domain cooldown) guardrails. The
+`humanlike-browse` built-in Skill (`1.2.0`) documents this cross-platform route.
+
+`ui_exec` exposes a concise OS-scoped tool description and lazily injects the
+full OS- and surface-scoped playbook (`ui_guide`) once on the first `ui_exec`
+call of an Operation (and again after `ui_reset`). Agents can reload the
+playbook on demand after context compaction with `await ui.help('guide')`.
+
+Context View Skill projection (`ViewStore.skillMapping`) supports optional OS
+applicability filtering via `platforms` (or `metadata.platforms`) in `SKILL.md`
+frontmatter; Skills without a `platforms` declaration project on every OS, while
+OS-restricted Skills are skipped on non-matching hosts.
+
+Windows Operations get `WindowsToolGuide`, macOS Operations get `MacToolGuide`,
+and Linux Operations get `NativeLinuxToolGuide`.
 
 Linux controls the signed-in user's X11 desktop. The driver `local_linux.py` is
 embedded in the Go binary; it reads windows through AT-SPI and sends input with
@@ -1273,8 +1352,13 @@ Input on a locked screen would reach the lock dialog, so every input first asks
 the desktop's screen saver service (GNOME, freedesktop, Cinnamon or Xfce) and
 fails with `SCREEN_LOCKED` while it is active. Only input enters the action
 record; a screenshot or window read that a Daemon crash interrupts sent
-nothing and leaves no block. When the driver exits, as after a lost
-accessibility bus, the next call starts a new driver.
+nothing and leaves no block. When an Operation ends cleanly without unknown
+actions, the Daemon resets `local_linux.py` (clearing clipboards and held
+inputs) and retains it in a 1-slot idle pool (5 minutes) so subsequent
+Operations skip Python and AT-SPI startup. When the driver exits, as after a
+lost accessibility bus, the next call starts a new driver. `paste_text` detects
+terminal windows by inspecting the active window's `WM_CLASS` via `libX11`
+directly rather than scanning all windows on the display.
 
 A window read walks at most 1,500 shown accessibility nodes, 30 levels deep, and
 skips hidden subtrees such as closed menus. A larger page still returns the

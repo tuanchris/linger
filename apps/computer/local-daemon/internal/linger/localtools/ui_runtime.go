@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,6 +38,16 @@ type uiDispatchReceipt struct {
 	Status string `json:"status"`
 }
 
+type deliveredWindowFrame struct {
+	pid, windowID int64
+	frameFingerprint
+}
+
+type retainedImage struct {
+	part   json.RawMessage
+	window deliveredWindowFrame
+}
+
 // uiExecution keeps script state for one Operation and execution lease.
 type uiExecution struct {
 	cancel    context.CancelFunc
@@ -50,14 +63,27 @@ type uiExecution struct {
 	blocked   map[string]bool
 	receipts  []uiDispatchReceipt
 	// driverFailed records that a driver call of this execution failed.
-	driverFailed bool
+	driverFailed        bool
+	viewportObservation string
+	viewportImageID     string
+	viewportDelivered   bool
 	// unknown keeps every unknown-outcome receipt for the Operation; a lost
 	// response or a reset must not hide which action may have applied.
 	unknown     []uiDispatchReceipt
 	lastResults map[string]json.RawMessage
-	images      map[string]json.RawMessage
+	images      map[string]retainedImage
+	delivered   deliveredWindowFrame
 	imageBytes  int
 	generation  uint64
+	// Loop guard across ui_exec calls (intentionally NOT cleared by ui_reset).
+	lastFailCodeHash string
+	lastFailErrSig   string
+	failPairStreak   int
+	failErrStreak    int
+	// Lazy first-call OS-scoped playbook state (reset by ui_reset).
+	guideInjected bool
+	// goos overrides runtime.GOOS in tests.
+	goos string
 }
 
 // BindUI runs after the local driver bindings have been installed.
@@ -71,7 +97,7 @@ func (m *Manager) BindUI(ctx context.Context, spec provider.OperationSpec, ident
 		return errors.New("managed UI JavaScript runtime is unavailable")
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	u := &uiExecution{cancel: cancel, set: set, endpoints: map[string]mcpproxy.ToolEndpoint{}, catalogs: map[string][]tool{}, slot: make(chan struct{}, 1), blocked: map[string]bool{}, images: map[string]json.RawMessage{}}
+	u := &uiExecution{cancel: cancel, set: set, endpoints: map[string]mcpproxy.ToolEndpoint{}, catalogs: map[string][]tool{}, slot: make(chan struct{}, 1), blocked: map[string]bool{}, images: map[string]retainedImage{}}
 	for _, endpoint := range endpoints {
 		if endpoint.Name != "computer" && endpoint.Name != "browser" {
 			cancel()
@@ -103,16 +129,8 @@ func (m *Manager) BindUI(ctx context.Context, spec provider.OperationSpec, ident
 func unifiedUITools() []tool {
 	return []tool{
 		{
-			Name: "ui_exec",
-			Description: "Execute one async JavaScript body for the longest sequence you can determine from current UI evidence. Await each action, inspect its result, branch or loop in this same body, then return the verified outcome. " +
-				"Return to the model for ambiguous choices, visual interpretation or missing information. Only properties of the global state object persist across ui_exec calls; keep plain data there, such as ids and text (state.pid=w.pid), never a view, which works only in the call that made it. Local variables such as v do not persist, and state itself cannot be reassigned. An uncaught script error resets state, so catch expected failures in the script. When the user specifies the next control, resolve it from the fresh observation and act immediately in this script. " +
-				"For repeated stages, read changing values from each observation in JavaScript and continue in a bounded loop. Never paste a value from the last model turn when the current UI supplies it. On an unrecognized stage return its observation before writing. " +
-				"Browser: let v=await ui.page(url) opens the page and returns its observation; v=await ui.page() or v=await v.observe() reads the current page again. Read v.text. Use v=await v.click(role,name), v=await v.type(role,name,text) or v=await v.select(role,name,[value]). " +
-				"Fill several named controls from one observation with v=await v.fill([{type,name,value},...]); type is the control role, e.g. textbox or combobox. " +
-				"macOS and Windows: when the user names an app and window, discover and read it in one call: const r=await ui.computer.list_windows({app:appName}); const matches=r.structuredContent.windows.filter(w=>w.title===windowTitle); if(matches.length!==1)return r.structuredContent.windows; const w=matches[0]; let v=await ui.window(w.pid,w.window_id).observe(); use v.text for reads. " +
-				"To act, pass the role and name exactly as shown in v.text: v=await v.click(role,name). Each named action returns the next observation. Use it for the next decision. Observe again for missing or changing state. " +
-				"To see a window, return await ui.computer.get_window_state({pid,window_id,include_screenshot:true}): a returned or emitted screenshot reaches you in this same call. A confirmed click only means the driver sent it, so after a click by coordinates return the next screenshot and check for the change you expected. If nothing changed, read the window again and click from that fresh screenshot before trying another route, and report what the screen shows when the control still does not respond. " +
-				"On recovery inspect existing field values first. Raw ui.browser and ui.computer methods return driver results. Use ui.emit(result) to choose which images and text to return, console.log for notes and ui.help('computer'), ui.help('browser'), or ui.help() for unfamiliar methods. Never replay an unknown write. Linger reviews each action before it runs.",
+			Name:        "ui_exec",
+			Description: uiExecDescription(runtime.GOOS),
 			InputSchema: schema(map[string]any{
 				"code": map[string]any{"type": "string", "minLength": 1, "maxLength": 65536, "description": "Async JavaScript body. Put repeated decisions in a for loop: inspect v.text, stop on completion or ambiguity, derive values from that view, then assign each awaited action back to v. " +
 					"Return what you read, e.g. return v.text. Do not yield between known stages. Single-step tasks need no loop."},
@@ -121,6 +139,19 @@ func unifiedUITools() []tool {
 		},
 		{Name: "ui_reset", Description: "Discard this Operation's persistent JavaScript state and image handles. Call it only after an image-budget note or when state holds values you no longer trust; it is not a finish step, so when the task is done answer the user without it. Does not close user apps, clear unknown action records, or replay actions. Re-read target state after resetting.", InputSchema: schema(map[string]any{})},
 	}
+}
+
+func (u *uiExecution) targetOS() string {
+	if u.goos != "" {
+		return u.goos
+	}
+	return runtime.GOOS
+}
+
+func (u *uiExecution) playbook() string {
+	_, hasBrowser := u.endpoints["browser"]
+	_, hasComputer := u.endpoints["computer"]
+	return buildUIPlaybook(u.targetOS(), hasBrowser, hasComputer)
 }
 
 func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessage) (json.RawMessage, error) {
@@ -144,8 +175,8 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 		if err := u.engine.Reset(ctx); err != nil {
 			return nil, err
 		}
-		u.images = map[string]json.RawMessage{}
-		u.imageBytes = 0
+		u.syncImageGeneration(u.engine.Generation())
+		u.guideInjected = false
 		return uiTextResult(map[string]any{"reset": true, "generation": u.engine.Generation(), "unknown_actions": u.unknown}), nil
 	}
 	if name != "ui_exec" {
@@ -160,6 +191,10 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 	}
 	if len(input.Code) == 0 || len(input.Code) > 65536 {
 		return nil, errors.New("UI code must contain 1 to 65536 bytes")
+	}
+	codeHash := hashNormalizedCode(input.Code)
+	if u.failPairStreak >= 2 && codeHash == u.lastFailCodeHash {
+		return u.loopGuardReply("UI_LOOP_GUARD: this exact script already failed identically " + strconv.Itoa(u.failPairStreak) + " times in a row (calling ui_reset does not fix script or target errors). Stop retrying the same script; inspect ui.help(), read fresh state, try a different route, or report the blocker to the user."), nil
 	}
 	budget := 165 * time.Second
 	if input.TimeoutMS != nil {
@@ -179,6 +214,10 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 	result, err := u.engine.Exec(ctx, scheduling, input.Code)
 	defer func() { u.syncImageGeneration(u.engine.Generation()) }()
 	summary := map[string]any{"generation": result.Generation, "value": result.Value, "receipts": u.receipts}
+	if !u.guideInjected {
+		summary["ui_guide"] = u.playbook()
+		u.guideInjected = true
+	}
 	if len(u.unknown) > 0 {
 		summary["unknown_actions"] = u.unknown
 	}
@@ -187,21 +226,44 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 		summary["current_generation"] = current
 	}
 	if err != nil {
+		errSig := normalizeUIErrorSignature(err.Error())
+		if codeHash == u.lastFailCodeHash && errSig == u.lastFailErrSig {
+			u.failPairStreak++
+		} else {
+			u.lastFailCodeHash = codeHash
+			u.failPairStreak = 1
+		}
+		if errSig == u.lastFailErrSig {
+			u.failErrStreak++
+		} else {
+			u.lastFailErrSig = errSig
+			u.failErrStreak = 1
+		}
 		summary["error"] = err.Error()
 		summary["last_results"] = u.lastResults
 		// A failed driver call carries its own code, such as a missing
 		// permission; only a failure of the script itself gets this hint.
 		if !u.driverFailed {
-			summary["hint"] = "The script threw, so fix the script: a JavaScript error is neither a macOS permission problem nor a site block. Receipts with status confirmed happened; do not repeat them. last_results holds each namespace's latest driver result, not the cause of the error."
+			summary["hint"] = "The script threw, so fix the script: a JavaScript error is neither an OS permission problem nor a site block. State was already reset after the throw, so do not call ui_reset. View helpers: ui.page() has text, observe(), capture(), clickAt(x,y,{visual}), click(role,name), type(role,name,text), select(role,name,values), fill(fields), screenshot(); ui.window(pid,window_id).observe() has text, observe(opts?), click(role,name,{visual?}), type(role,name,text), press(key), hotkey(keys), screenshot(). Receipts with status confirmed happened; do not repeat them. last_results holds each namespace's latest driver result, not the cause of the error."
 		}
+		if u.failPairStreak >= 2 || u.failErrStreak >= 3 {
+			summary["loop_warning"] = fmt.Sprintf("UI_LOOP_GUARD warning: repeated failure detected (%d identical script+error failures, %d identical error signatures). Do not retry the same code or call ui_reset; change your approach, call ui.help(), or report the blocker.", u.failPairStreak, u.failErrStreak)
+		}
+	} else {
+		u.lastFailCodeHash = ""
+		u.lastFailErrSig = ""
+		u.failPairStreak = 0
+		u.failErrStreak = 0
 	}
 	content := []json.RawMessage{}
 	expandedBytes := 0
 	hasImage := false
+	lastWindow := u.delivered
 	expand := func(outputs []json.RawMessage) bool {
 		for _, output := range outputs {
 			var outputHasImage bool
-			parts, expandErr := u.expandContent(output, 0, &outputHasImage)
+			candidate := lastWindow
+			parts, expandErr := u.expandContent(output, 0, &outputHasImage, &candidate)
 			for _, part := range parts {
 				expandedBytes += len(part)
 			}
@@ -213,6 +275,7 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 				summary["error"] = err.Error()
 				return false
 			}
+			lastWindow = candidate
 			content = append(content, parts...)
 			hasImage = hasImage || outputHasImage
 		}
@@ -242,7 +305,17 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 	if !hasImage {
 		reply["structuredContent"] = summary
 	}
-	return json.Marshal(reply)
+	encodedReply, encodeErr := json.Marshal(reply)
+	if encodeErr == nil && err == nil {
+		u.delivered = lastWindow
+	} else {
+		u.viewportDelivered = false
+		if hasImage {
+			// A partial error response cannot establish which frames were shown.
+			u.delivered = deliveredWindowFrame{}
+		}
+	}
+	return encodedReply, encodeErr
 }
 
 func decodeUI[T any](data []byte, result *T) error {
@@ -261,6 +334,39 @@ func uiTextResult(value any) json.RawMessage {
 	encoded, _ := json.Marshal(value)
 	result, _ := json.Marshal(map[string]any{"content": []any{map[string]string{"type": "text", "text": string(encoded)}}, "structuredContent": value})
 	return result
+}
+
+func (u *uiExecution) loopGuardReply(message string) json.RawMessage {
+	summary := map[string]any{
+		"generation": u.engine.Generation(),
+		"value":      nil,
+		"receipts":   []uiDispatchReceipt{},
+		"error":      message,
+	}
+	if len(u.unknown) > 0 {
+		summary["unknown_actions"] = u.unknown
+	}
+	encoded, _ := json.Marshal(summary)
+	result, _ := json.Marshal(map[string]any{
+		"isError":           true,
+		"content":           []any{map[string]string{"type": "text", "text": string(encoded)}},
+		"structuredContent": summary,
+	})
+	return result
+}
+
+func hashNormalizedCode(code string) string {
+	normalized := strings.Join(strings.Fields(code), " ")
+	sum := sha256.Sum256([]byte(normalized))
+	return hex.EncodeToString(sum[:16])
+}
+
+func normalizeUIErrorSignature(message string) string {
+	first, _, _ := strings.Cut(strings.TrimSpace(message), "\n")
+	if len(first) > 200 {
+		first = first[:200]
+	}
+	return strings.Join(strings.Fields(first), " ")
 }
 
 func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output json.RawMessage, err error) {
@@ -302,6 +408,20 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 	if json.Unmarshal(call.Arguments, &object) != nil || object == nil {
 		return nil, errors.New("UI method arguments must be an object")
 	}
+	// Consume the previous observation on any browser call that proceeds to
+	// dispatch. A bound call rejected before dispatch with a mismatched token
+	// never reaches the browser and must not consume a different valid token.
+	if call.Namespace == "browser" {
+		token, bound := object["expectedObservation"]
+		if call.Method == "mouse_click_xy" || bound {
+			var expected string
+			if u.viewportObservation == "" || json.Unmarshal(token, &expected) != nil || expected != u.viewportObservation || (call.Method == "mouse_click_xy" && !u.viewportDelivered) {
+				u.receipts = append(u.receipts, uiDispatchReceipt{Server: endpoint.Name, Method: name, Status: "not_dispatched"})
+				return nil, errors.New("browser viewport observation expired; observe again")
+			}
+		}
+		u.viewportObservation, u.viewportImageID, u.viewportDelivered = "", "", false
+	}
 	fullName := "mcp__" + endpoint.Name + "__" + name
 	write := !permission.ReadOnlyLocalTool(fullName, string(call.Arguments))
 	if write && u.blocked[endpoint.Name] {
@@ -340,7 +460,8 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 		Content []struct {
 			Text string `json:"text"`
 		} `json:"content"`
-		Structured json.RawMessage `json:"structuredContent"`
+		Structured json.RawMessage                      `json:"structuredContent"`
+		Meta       struct{ ViewportObservation string } `json:"_meta"`
 	}
 	if json.Unmarshal(result, &envelope) != nil || envelope.Content == nil {
 		u.markUnknown(index, write)
@@ -350,11 +471,17 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 		Outcome string `json:"outcome"`
 	}
 	_ = json.Unmarshal(envelope.Structured, &structured)
-	if structured.Outcome == "unknown" {
+	coordinate := name == "browser_mouse_click_xy"
+	if structured.Outcome == "unknown" || (coordinate && structured.Outcome != "confirmed" && structured.Outcome != "not_dispatched") {
 		u.markUnknown(index, write)
 		return nil, errors.New("UI tool outcome is unknown; inspect the current state")
 	}
-	if envelope.IsError {
+	if coordinate && structured.Outcome == "confirmed" && envelope.IsError {
+		// The driver finished input before the post-action observation failed.
+		u.receipts[index].Status = "confirmed"
+		return json.RawMessage(`{"content":[{"type":"text","text":"Click delivered; viewport observation unavailable."}],"visual_status":"unavailable"}`), nil
+	}
+	if envelope.IsError || (coordinate && structured.Outcome == "not_dispatched") {
 		u.receipts[index].Status = "failed"
 		if structured.Outcome == "not_dispatched" {
 			u.receipts[index].Status = "not_dispatched"
@@ -372,7 +499,10 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 	}
 	u.receipts[index].Status = "confirmed"
 	delete(u.lastResults, endpoint.Name)
-	retained, err := u.retainImages(result)
+	retained, err := u.retainImages(result, call)
+	if err == nil && call.Namespace == "browser" {
+		u.viewportObservation = envelope.Meta.ViewportObservation
+	}
 	if err == nil && len(retained) <= 262144 {
 		u.lastResults[endpoint.Name] = retained
 	}
@@ -392,7 +522,9 @@ func (u *uiExecution) syncImageGeneration(generation uint64) {
 		return
 	}
 	u.generation = generation
-	u.images = map[string]json.RawMessage{}
+	u.viewportObservation, u.viewportImageID, u.viewportDelivered = "", "", false
+	u.images = map[string]retainedImage{}
+	u.delivered = deliveredWindowFrame{}
 	u.imageBytes = 0
 }
 
@@ -408,11 +540,24 @@ func (u *uiExecution) availableNamespaces() []string {
 
 func (u *uiExecution) help(ctx context.Context, topic string) (json.RawMessage, error) {
 	if topic == "" {
-		return json.Marshal(map[string]any{"namespaces": u.availableNamespaces(), "state": "Only properties of the global state object persist across calls. Await each method. Use ui.emit(result) for native images and selected output. Read namespace help for unfamiliar methods. Methods return original MCP content and optional structuredContent. Errors throw; unknown effects cannot be retried.", "scope": "This Operation and execution lease only; resets invalidate state and image handles."})
+		return json.Marshal(map[string]any{
+			"namespaces": u.availableNamespaces(),
+			"topics":     append([]string{"guide"}, u.availableNamespaces()...),
+			"state":      "Only properties of the global state object persist across calls. Await each method. Use ui.emit(result) for native images and selected output. Call ui.help('guide') for the full OS-scoped UI playbook, or ui.help('<namespace>') for method schemas. Methods return original MCP content and optional structuredContent. Errors throw; unknown effects cannot be retried.",
+			"scope":      "This Operation and execution lease only; resets invalidate state and image handles.",
+		})
+	}
+	if topic == "guide" {
+		return json.Marshal(map[string]any{
+			"topic":    "guide",
+			"os":       u.targetOS(),
+			"surfaces": u.availableNamespaces(),
+			"guide":    u.playbook(),
+		})
 	}
 	endpoint, ok := u.endpoints[topic]
 	if !ok {
-		calls := []string{"ui.help()"}
+		calls := []string{"ui.help()", `ui.help("guide")`}
 		for _, name := range u.availableNamespaces() {
 			calls = append(calls, fmt.Sprintf("ui.help(%q)", name))
 		}
@@ -515,7 +660,7 @@ func (u *uiExecution) rpc(ctx context.Context, endpoint mcpproxy.ToolEndpoint, m
 	return envelope.Result, nil
 }
 
-func (u *uiExecution) retainImages(raw json.RawMessage) (json.RawMessage, error) {
+func (u *uiExecution) retainImages(raw json.RawMessage, call uiruntime.Call) (json.RawMessage, error) {
 	var result map[string]json.RawMessage
 	if json.Unmarshal(raw, &result) != nil {
 		return nil, errors.New("invalid UI result")
@@ -527,27 +672,63 @@ func (u *uiExecution) retainImages(raw json.RawMessage) (json.RawMessage, error)
 	if err := json.Unmarshal(result["content"], &content); err != nil {
 		return nil, err
 	}
-	for i, part := range content {
-		var kind struct {
-			Type string `json:"type"`
+	var window deliveredWindowFrame
+	var options struct {
+		PID      int64
+		WindowID int64 `json:"window_id"`
+		Visual   string
+	}
+	if frame := result["_window_frame"]; frame != nil {
+		delete(result, "_window_frame")
+		if call.Namespace == "computer" && call.Method == "click" && json.Unmarshal(call.Arguments, &options) == nil && json.Unmarshal(frame, &window.frameFingerprint) == nil {
+			window.pid, window.windowID = options.PID, options.WindowID
 		}
+	}
+	var meta struct{ ViewportPixels bool }
+	if call.Namespace == "browser" && call.Method == "take_screenshot" {
+		_ = json.Unmarshal(result["_meta"], &meta)
+	}
+	kept := content[:0]
+	for _, part := range content {
+		var kind struct{ Type string }
 		if json.Unmarshal(part, &kind) != nil {
 			return nil, errors.New("invalid UI content")
 		}
 		if kind.Type != "image" {
+			kept = append(kept, part)
 			continue
 		}
+		if window.Pixels != "" {
+			status := "changed"
+			switch {
+			case u.delivered.pid != window.pid || u.delivered.windowID != window.windowID || u.delivered.Width != window.Width || u.delivered.Height != window.Height:
+				status = "baseline"
+			case u.delivered == window:
+				status = "unchanged"
+			}
+			result["visual_status"], _ = json.Marshal(status)
+			if options.Visual == "if_changed" && status == "unchanged" {
+				continue
+			}
+		}
 		if u.imageBytes+len(part) > uiImageBudget {
-			// The action already completed, so an error here would invite a replay.
-			content[i], _ = json.Marshal(map[string]string{"type": "text", "text": "Image omitted: the UI image budget is exhausted. Call ui_reset to capture more images."})
+			if window.Pixels != "" {
+				result["visual_status"] = json.RawMessage(`"unavailable"`)
+			}
+			note, _ := json.Marshal(map[string]string{"type": "text", "text": "Image omitted: the UI image budget is exhausted. Call ui_reset to capture more images."})
+			kept = append(kept, note)
 			continue
 		}
 		id := rand.Text()
-		u.images[id] = part
+		if meta.ViewportPixels {
+			u.viewportImageID = id
+		}
+		u.images[id] = retainedImage{part, window}
 		u.imageBytes += len(part)
-		content[i], _ = json.Marshal(map[string]string{"type": "image", "image_id": id})
+		handle, _ := json.Marshal(map[string]string{"type": "image", "image_id": id})
+		kept = append(kept, handle)
 	}
-	result["content"], _ = json.Marshal(content)
+	result["content"], _ = json.Marshal(kept)
 	return json.Marshal(result)
 }
 
@@ -571,14 +752,14 @@ func (u *uiExecution) returnedImages(value json.RawMessage) []json.RawMessage {
 			Type    string `json:"type"`
 			ImageID string `json:"image_id"`
 		}
-		if json.Unmarshal(part, &handle) == nil && handle.Type == "image" && u.images[handle.ImageID] != nil {
+		if json.Unmarshal(part, &handle) == nil && handle.Type == "image" && u.images[handle.ImageID].part != nil {
 			images = append(images, part)
 		}
 	}
 	return images
 }
 
-func (u *uiExecution) expandContent(raw json.RawMessage, depth int, hasImage *bool) ([]json.RawMessage, error) {
+func (u *uiExecution) expandContent(raw json.RawMessage, depth int, hasImage *bool, lastWindow *deliveredWindowFrame) ([]json.RawMessage, error) {
 	if depth > 1 {
 		return nil, errors.New("UI content envelopes cannot be nested")
 	}
@@ -597,17 +778,23 @@ func (u *uiExecution) expandContent(raw json.RawMessage, depth int, hasImage *bo
 		return []json.RawMessage{part}, nil //nolint:nilerr // Non-object values are represented as text.
 	}
 	if object.Type == "image" {
-		part, ok := u.images[object.ImageID]
+		image, ok := u.images[object.ImageID]
 		if !ok {
 			return nil, errors.New("UI image handle is stale or unavailable")
 		}
 		*hasImage = true
-		return []json.RawMessage{part}, nil
+		if object.ImageID == u.viewportImageID {
+			u.viewportDelivered = true
+		}
+		if image.window.Pixels != "" {
+			*lastWindow = image.window
+		}
+		return []json.RawMessage{image.part}, nil
 	}
 	if object.Content != nil {
 		var out []json.RawMessage
 		for _, c := range object.Content {
-			parts, err := u.expandContent(c, depth+1, hasImage)
+			parts, err := u.expandContent(c, depth+1, hasImage, lastWindow)
 			if err != nil {
 				return nil, err
 			}

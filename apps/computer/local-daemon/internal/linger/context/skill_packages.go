@@ -14,6 +14,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -103,10 +104,17 @@ func (s *ViewStore) skillMapping(ctx context.Context, skills []Skill, fetch func
 			return Mapping{}, result.err
 		}
 	}
+	targetOS := s.goos
+	if targetOS == "" {
+		targetOS = runtime.GOOS
+	}
 	for index, skill := range skills {
 		result := results[index]
 		if result.err != nil {
 			return Mapping{}, result.err
+		}
+		if !skillAppliesToOS(result.directory, targetOS) {
+			continue
 		}
 		for _, file := range result.files {
 			mapping.Files = append(mapping.Files, FileInput{
@@ -117,6 +125,122 @@ func (s *ViewStore) skillMapping(ctx context.Context, skills []Skill, fetch func
 		}
 	}
 	return mapping, nil
+}
+
+// skillAppliesToOS reports whether the SKILL.md inside directory applies to
+// targetOS. Skills without a platforms declaration apply to every OS.
+func skillAppliesToOS(directory, targetOS string) bool {
+	content, err := os.ReadFile(filepath.Join(directory, "SKILL.md"))
+	if err != nil {
+		return true
+	}
+	platforms := parseSkillPlatforms(content)
+	if len(platforms) == 0 {
+		return true
+	}
+	want := normalizeSkillPlatform(targetOS)
+	for _, platform := range platforms {
+		if platform == want {
+			return true
+		}
+	}
+	return false
+}
+
+// parseSkillPlatforms extracts an optional platforms list from YAML frontmatter
+// (either top-level `platforms:` or nested under `metadata:`).
+func parseSkillPlatforms(content []byte) []string {
+	text := strings.ReplaceAll(string(content), "\r\n", "\n")
+	lines := strings.Split(text, "\n")
+	if len(lines) < 3 || strings.TrimSpace(lines[0]) != "---" {
+		return nil
+	}
+	end := -1
+	for i := 1; i < len(lines); i++ {
+		if strings.TrimSpace(lines[i]) == "---" {
+			end = i
+			break
+		}
+	}
+	if end < 0 {
+		return nil
+	}
+	var out []string
+	addValue := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		trimmed = strings.Trim(trimmed, `"'`)
+		if p := normalizeSkillPlatform(trimmed); p != "" {
+			out = append(out, p)
+		}
+	}
+	parseInline := func(rest string) bool {
+		rest = strings.TrimSpace(rest)
+		if rest == "" {
+			return false
+		}
+		if strings.HasPrefix(rest, "[") && strings.HasSuffix(rest, "]") {
+			inner := strings.TrimSpace(rest[1 : len(rest)-1])
+			if inner == "" {
+				return true
+			}
+			for _, part := range strings.Split(inner, ",") {
+				addValue(part)
+			}
+			return true
+		}
+		addValue(rest)
+		return true
+	}
+	inMetadata := false
+	collectingList := false
+	listIndent := -1
+	for i := 1; i < end; i++ {
+		line := lines[i]
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		indent := len(line) - len(strings.TrimLeft(line, " "))
+		if collectingList {
+			if indent >= listIndent && strings.HasPrefix(trimmed, "- ") {
+				addValue(strings.TrimPrefix(trimmed, "- "))
+				continue
+			}
+			collectingList = false
+		}
+		if indent == 0 {
+			inMetadata = trimmed == "metadata:"
+			if strings.HasPrefix(trimmed, "platforms:") {
+				rest := strings.TrimPrefix(trimmed, "platforms:")
+				if !parseInline(rest) {
+					collectingList = true
+					listIndent = indent
+				}
+			}
+			continue
+		}
+		if inMetadata && strings.HasPrefix(trimmed, "platforms:") {
+			rest := strings.TrimPrefix(trimmed, "platforms:")
+			if !parseInline(rest) {
+				collectingList = true
+				listIndent = indent
+			}
+		}
+	}
+	return out
+}
+
+func normalizeSkillPlatform(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "darwin", "macos", "osx", "mac":
+		return "darwin"
+	case "windows", "win32", "win":
+		return "windows"
+	case "linux":
+		return "linux"
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
 }
 
 func (c *skillPackageCache) lock(digest string) *sync.Mutex {

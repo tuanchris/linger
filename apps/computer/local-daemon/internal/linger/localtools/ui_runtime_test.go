@@ -5,11 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -18,6 +21,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/mcpproxy"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/uiruntime"
 )
 
 type uiRuntimeFixture struct {
@@ -27,6 +31,11 @@ type uiRuntimeFixture struct {
 }
 
 func newUIRuntimeFixture(t *testing.T, required bool, callback func(context.Context, string, json.RawMessage) (json.RawMessage, error)) *uiRuntimeFixture {
+	t.Helper()
+	return newUIRuntimeDriverFixture(t, required, "browser", []string{"browser_type", "browser_snapshot", "browser_click", "browser_take_screenshot"}, callback)
+}
+
+func newUIRuntimeDriverFixture(t *testing.T, required bool, namespace string, names []string, callback func(context.Context, string, json.RawMessage) (json.RawMessage, error)) *uiRuntimeFixture {
 	t.Helper()
 	node, err := exec.LookPath("node")
 	if err != nil {
@@ -42,17 +51,15 @@ func newUIRuntimeFixture(t *testing.T, required bool, callback func(context.Cont
 			t.Error(err)
 		}
 	})
-	methods := []tool{
-		{Name: "browser_type", InputSchema: schema(map[string]any{})},
-		{Name: "browser_snapshot", InputSchema: schema(map[string]any{})},
-		{Name: "browser_click", InputSchema: schema(map[string]any{})},
-		{Name: "browser_take_screenshot", InputSchema: schema(map[string]any{})},
+	var methods []tool
+	for _, name := range names {
+		methods = append(methods, tool{Name: name, InputSchema: schema(map[string]any{})})
 	}
 	original, err := openToolServer(t.Context(), identity, methods, callback, mcpproxy.LocalToolTimeout)
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = set.AddLocal(mcpproxy.LocalBinding{Name: "browser", URL: original.url, ToolNames: []string{"browser_type", "browser_snapshot", "browser_click", "browser_take_screenshot"}, WaitReady: original.waitReady, Close: original.server.Close})
+	err = set.AddLocal(mcpproxy.LocalBinding{Name: namespace, URL: original.url, ToolNames: names, WaitReady: original.waitReady, Close: original.server.Close})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,9 +191,13 @@ func (*denyUIRequester) Forget(string) {}
 
 func TestUnifiedUIReviewsOriginalActionBeforeDispatch(t *testing.T) {
 	var dispatched atomic.Int32
-	f := newUIRuntimeFixture(t, true, func(context.Context, string, json.RawMessage) (json.RawMessage, error) {
+	names := []string{"browser_click", "browser_snapshot", "browser_mouse_click_xy", "browser_take_screenshot"}
+	f := newUIRuntimeDriverFixture(t, true, "browser", names, func(_ context.Context, name string, _ json.RawMessage) (json.RawMessage, error) {
 		dispatched.Add(1)
-		return uiTextResult("ready"), nil
+		if name == "browser_take_screenshot" {
+			return json.RawMessage(`{"_meta":{"viewportObservation":"frame","viewportPixels":true},"content":[{"type":"image","mimeType":"image/png","data":"aQ=="}]}`), nil
+		}
+		return json.RawMessage(`{"_meta":{"viewportObservation":"current"},"content":[]}`), nil
 	})
 	if _, err := f.set.RegisterToolReviewer(nil); err == nil {
 		t.Fatal("required reviewer accepted nil")
@@ -205,9 +216,66 @@ func TestUnifiedUIReviewsOriginalActionBeforeDispatch(t *testing.T) {
 	if strings.Contains(string(got), `"isError":true`) || dispatched.Load() != 1 || requester.calls != 1 {
 		t.Fatalf("read review changed: %s", got)
 	}
+	f.execute(t, `const f=await (await ui.page()).capture();state.viewport=f._meta.viewportObservation;return f;`)
+	got = f.execute(t, `await (await ui.page({viewportObservation:state.viewport})).clickAt(1,2,{visual:'always'});`)
+	if !strings.Contains(string(got), "fixture denied") || dispatched.Load() != 3 || requester.tool != "mcp__browser__browser_mouse_click_xy" {
+		t.Fatalf("viewport review bypass: %s %+v %d", got, requester, dispatched.Load())
+	}
 	clear()
 	if got = f.execute(t, `return await ui.browser.snapshot({});`); !strings.Contains(string(got), "not ready") {
 		t.Fatalf("closed authority remained usable: %s", got)
+	}
+}
+
+func TestUnifiedUIViewportInputReceipts(t *testing.T) {
+	for _, tc := range []struct{ name, result, status string }{
+		{"modal skipped callback", `{"content":[],"structuredContent":{"outcome":"not_dispatched"}}`, "not_dispatched"},
+		{"modal interrupted input", `{"content":[],"structuredContent":{"outcome":"unknown"}}`, "unknown"},
+		{"missing driver proof", `{"content":[]}`, "unknown"},
+		{"post-input addError", `{"isError":true,"content":[{"type":"text","text":"readback failed"}],"structuredContent":{"outcome":"confirmed"}}`, "confirmed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			names := []string{"browser_mouse_click_xy", "browser_take_screenshot"}
+			f := newUIRuntimeDriverFixture(t, false, "browser", names, func(_ context.Context, name string, _ json.RawMessage) (json.RawMessage, error) {
+				if name == "browser_take_screenshot" {
+					return json.RawMessage(`{"content":[{"type":"image","data":"aQ==","mimeType":"image/png"}],"_meta":{"viewportObservation":"screen","viewportPixels":true}}`), nil
+				}
+				calls.Add(1)
+				return json.RawMessage(tc.result), nil
+			})
+			clear, err := f.set.RegisterToolReviewer(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer clear()
+			frame := f.execute(t, `return await ui.browser.take_screenshot({});`)
+			if !strings.Contains(string(frame), `"type":"image"`) {
+				t.Fatal(string(frame))
+			}
+			// A mismatched token refused before dispatch must not consume the valid token
+			// when caught inside the same generation.
+			stale := f.execute(t, `try { await ui.browser.mouse_click_xy({x:1,y:2,expectedObservation:'stale'}); return 'accepted'; } catch (e) { return e.message; }`)
+			if calls.Load() != 0 || !strings.Contains(string(stale), "observation expired") {
+				t.Fatalf("stale token unexpected result: calls=%d reply=%s", calls.Load(), stale)
+			}
+			const input = `return await ui.browser.mouse_click_xy({x:1,y:2,expectedObservation:'screen'})`
+			reply := f.execute(t, input)
+			receipts := cancellationSummary(t, reply).Structured.Receipts
+			if len(receipts) != 1 || receipts[0].Status != tc.status {
+				t.Fatalf("receipt: %s", reply)
+			}
+			if tc.status == "confirmed" && (!strings.Contains(string(reply), "unavailable") || strings.Contains(string(reply), `"isError":true`)) {
+				t.Fatal(string(reply))
+			}
+			if tc.status == "unknown" {
+				f.execute(t, `return await ui.browser.take_screenshot({});`)
+			}
+			again := f.execute(t, input)
+			if calls.Load() != 1 || !strings.Contains(string(again), `"isError":true`) {
+				t.Fatalf("replayed after %s: %s", tc.status, again)
+			}
+		})
 	}
 }
 
@@ -416,8 +484,8 @@ func TestUnifiedUIExpandedImagesStayBounded(t *testing.T) {
 }
 
 func TestUIImageBudgetNeverFailsACompletedAction(t *testing.T) {
-	u := &uiExecution{images: map[string]json.RawMessage{}, imageBytes: uiImageBudget}
-	got, err := u.retainImages(json.RawMessage(`{"content":[{"type":"image","data":"AAAA","mimeType":"image/png"},{"type":"text","text":"clicked"}]}`))
+	u := &uiExecution{images: map[string]retainedImage{}, imageBytes: uiImageBudget}
+	got, err := u.retainImages(json.RawMessage(`{"content":[{"type":"image","data":"AAAA","mimeType":"image/png"},{"type":"text","text":"clicked"}]}`), uiruntime.Call{})
 	if err != nil || len(u.images) != 0 || !strings.Contains(string(got), "Image omitted") || !strings.Contains(string(got), "clicked") {
 		t.Fatalf("got=%s err=%v", got, err)
 	}
@@ -438,25 +506,49 @@ func TestUIUnreachableDriverIsNotDispatched(t *testing.T) {
 }
 
 func TestUnifiedUIToolGuidanceAndInvalidHelpTopic(t *testing.T) {
-	description := unifiedUITools()[0].Description
-	for _, want := range []string{
-		"macOS and Windows: when the user names an app and window, discover and read it in one call:",
-		"To act, pass the role and name exactly as shown in v.text: v=await v.click(role,name).",
-		"and ui.help('computer'), ui.help('browser'), or ui.help() for unfamiliar methods.",
+	for _, tc := range []struct {
+		os     string
+		want   []string
+		forbid []string
+	}{
+		{
+			os: "darwin",
+			want: []string{
+				"macOS desktop: discover and read a named window in one call:",
+				"copying exact role/name from v.text.",
+				"ui.help('guide')",
+				"ui.help('computer'), ui.help('browser'), or ui.help()",
+			},
+			forbid: []string{"Windows desktop:", "Linux desktop:", "v.click('AXButton',name)", "'Button' on Windows", "ui.help(namespace)"},
+		},
+		{
+			os: "windows",
+			want: []string{
+				"Windows desktop: discover and read a named window in one call:",
+				"All input stays in the background.",
+				"ui.help('guide')",
+			},
+			forbid: []string{"macOS desktop:", "Linux desktop:"},
+		},
+		{
+			os: "linux",
+			want: []string{
+				"Linux desktop: call await ui.computer.get_window_state({})",
+				"ui.help('guide')",
+			},
+			forbid: []string{"macOS desktop:", "Windows desktop:"},
+		},
 	} {
-		if !strings.Contains(description, want) {
-			t.Fatalf("ui_exec description missing %q: %s", want, description)
+		description := uiExecDescription(tc.os)
+		for _, want := range tc.want {
+			if !strings.Contains(description, want) {
+				t.Fatalf("uiExecDescription(%s) missing %q: %s", tc.os, want, description)
+			}
 		}
-	}
-	for _, stale := range []string{
-		"macOS: when the user names",
-		"Desktop: when the user names",
-		"v.click('AXButton',name)",
-		"'Button' on Windows",
-		"ui.help(namespace)",
-	} {
-		if strings.Contains(description, stale) {
-			t.Fatalf("ui_exec description kept stale text %q: %s", stale, description)
+		for _, stale := range tc.forbid {
+			if strings.Contains(description, stale) {
+				t.Fatalf("uiExecDescription(%s) leaked %q: %s", tc.os, stale, description)
+			}
 		}
 	}
 
@@ -470,7 +562,7 @@ func TestUnifiedUIToolGuidanceAndInvalidHelpTopic(t *testing.T) {
 	defer clear()
 
 	reply := cancellationSummary(t, f.execute(t, `await ui.help('window')`))
-	wantErr := `help topic "window" is invalid; call ui.help() or ui.help("browser")`
+	wantErr := `help topic "window" is invalid; call ui.help(), ui.help("guide"), or ui.help("browser")`
 	if !reply.IsError || !strings.Contains(reply.Structured.Error, wantErr) || strings.Contains(reply.Structured.Error, "computer") {
 		t.Fatalf("invalid help topic error = %q (isError=%v), want %q", reply.Structured.Error, reply.IsError, wantErr)
 	}
@@ -483,12 +575,12 @@ func TestUnifiedUIToolGuidanceAndInvalidHelpTopic(t *testing.T) {
 		{
 			name:      "computer only",
 			endpoints: map[string]mcpproxy.ToolEndpoint{"computer": {}},
-			want:      `help topic "window" is invalid; call ui.help() or ui.help("computer")`,
+			want:      `help topic "window" is invalid; call ui.help(), ui.help("guide"), or ui.help("computer")`,
 		},
 		{
 			name:      "computer and browser",
 			endpoints: map[string]mcpproxy.ToolEndpoint{"computer": {}, "browser": {}},
-			want:      `help topic "window" is invalid; call ui.help(), ui.help("computer"), or ui.help("browser")`,
+			want:      `help topic "window" is invalid; call ui.help(), ui.help("guide"), ui.help("computer"), or ui.help("browser")`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -498,5 +590,246 @@ func TestUnifiedUIToolGuidanceAndInvalidHelpTopic(t *testing.T) {
 				t.Fatalf("help() error = %v, want %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestUnifiedUILazyPlaybookInjectionAndGuideHelp(t *testing.T) {
+	f := newUIRuntimeFixture(t, false, func(context.Context, string, json.RawMessage) (json.RawMessage, error) {
+		return uiTextResult("ok"), nil
+	})
+	clear, err := f.set.RegisterToolReviewer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear()
+
+	// First ui_exec call lazily attaches the OS- and surface-scoped playbook once.
+	first := f.execute(t, `return "first";`)
+	if !strings.Contains(string(first), `"ui_guide":`) || !strings.Contains(string(first), "Browser surface") {
+		t.Fatalf("first ui_exec did not attach ui_guide: %s", first)
+	}
+	if strings.Contains(string(first), "desktop surface") {
+		t.Fatalf("browser-only fixture leaked desktop playbook: %s", first)
+	}
+
+	// Second ui_exec call does not repeat ui_guide.
+	second := f.execute(t, `return "second";`)
+	if strings.Contains(string(second), `"ui_guide":`) {
+		t.Fatalf("second ui_exec repeated ui_guide: %s", second)
+	}
+
+	// ui.help('guide') reloads the playbook on demand (post-compaction recovery).
+	guideResp := f.execute(t, `return await ui.help('guide');`)
+	if !strings.Contains(string(guideResp), `"topic":"guide"`) || !strings.Contains(string(guideResp), "Core ui_exec workflow:") {
+		t.Fatalf("ui.help('guide') unexpected response: %s", guideResp)
+	}
+
+	// ui_reset re-arms lazy first-call playbook injection.
+	_ = f.rpc(t, t.Context(), "tools/call", map[string]any{"name": "ui_reset", "arguments": map[string]any{}})
+	afterReset := f.execute(t, `return "after-reset";`)
+	if !strings.Contains(string(afterReset), `"ui_guide":`) {
+		t.Fatalf("first ui_exec after ui_reset did not re-attach ui_guide: %s", afterReset)
+	}
+
+	// Verify OS-specific isolation of buildUIPlaybook across all 3 platforms.
+	winGuide := buildUIPlaybook("windows", true, true)
+	for _, want := range []string{"Windows desktop surface", "separate top-level HWND", "StartMenuExperienceHost", "visual_status: 'unavailable'", "humanlike-browse"} {
+		if !strings.Contains(winGuide, want) {
+			t.Fatalf("windows playbook missing %q", want)
+		}
+	}
+	if strings.Contains(winGuide, "macOS desktop surface") || strings.Contains(winGuide, "Linux desktop surface") {
+		t.Fatalf("windows playbook leaked another OS: %s", winGuide)
+	}
+
+	linuxGuide := buildUIPlaybook("linux", true, true)
+	for _, want := range []string{"Linux desktop surface", "click_element", "unattended/Xvfb", "humanlike-browse"} {
+		if !strings.Contains(linuxGuide, want) {
+			t.Fatalf("linux playbook missing %q", want)
+		}
+	}
+	if strings.Contains(linuxGuide, "Windows desktop surface") || strings.Contains(linuxGuide, "macOS desktop surface") {
+		t.Fatalf("linux playbook leaked another OS: %s", linuxGuide)
+	}
+
+	macGuide := buildUIPlaybook("darwin", false, true)
+	if !strings.Contains(macGuide, "macOS desktop surface") || strings.Contains(macGuide, "Browser surface") {
+		t.Fatalf("computer-only mac playbook wrong sections: %s", macGuide)
+	}
+}
+
+func TestUnifiedUILoopGuardSurvivesResetAndResetsOnSuccess(t *testing.T) {
+	var calls atomic.Int32
+	f := newUIRuntimeFixture(t, false, func(_ context.Context, _ string, _ json.RawMessage) (json.RawMessage, error) {
+		calls.Add(1)
+		return uiTextResult("ok"), nil
+	})
+	clear, err := f.set.RegisterToolReviewer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear()
+
+	badScript := `await ui.browser.snapshot({}); const x = {}; return x.missing.find(y => y);`
+	first := f.execute(t, badScript)
+	if !strings.Contains(string(first), `"isError":true`) || strings.Contains(string(first), "macOS permission problem") || !strings.Contains(string(first), "OS permission problem") {
+		t.Fatalf("first failure hint unexpected: %s", first)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("first attempt calls=%d, want 1", calls.Load())
+	}
+	// Resetting UI state must NOT reset the loop guard streak.
+	_ = f.rpc(t, t.Context(), "tools/call", map[string]any{"name": "ui_reset", "arguments": map[string]any{}})
+	second := f.execute(t, badScript)
+	if !strings.Contains(string(second), "UI_LOOP_GUARD") || calls.Load() != 2 {
+		t.Fatalf("second attempt should warn after 2nd identical failure: calls=%d resp=%s", calls.Load(), second)
+	}
+	_ = f.rpc(t, t.Context(), "tools/call", map[string]any{"name": "ui_reset", "arguments": map[string]any{}})
+	third := f.execute(t, badScript)
+	if !strings.Contains(string(third), "UI_LOOP_GUARD") || calls.Load() != 2 {
+		t.Fatalf("third identical attempt was not blocked before dispatch: calls=%d resp=%s", calls.Load(), third)
+	}
+	// A successful script resets the streak so later scripts work normally.
+	okResp := f.execute(t, `return "recovered";`)
+	if strings.Contains(string(okResp), `"isError":true`) {
+		t.Fatalf("recovery script failed: %s", okResp)
+	}
+	fourth := f.execute(t, badScript)
+	if strings.Contains(string(fourth), "UI_LOOP_GUARD") || calls.Load() != 3 {
+		t.Fatalf("streak did not clear after success: calls=%d resp=%s", calls.Load(), fourth)
+	}
+}
+
+// A one-pixel PNG stays lossless during ordinary screenshot compaction.
+const visualFixturePNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNoAAAAggCBd81ytgAAAABJRU5ErkJggg=="
+
+func TestUnifiedUIWindowClickVisual(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS window driver fixture")
+	}
+	marker := filepath.Join(t.TempDir(), "calls.jsonl")
+	driver := cuaFixtureSession(t, "window-view-visual", marker)
+	f := newUIRuntimeDriverFixture(t, false, "computer", []string{"get_window_state", "click"}, driver.call)
+	clear, err := f.set.RegisterToolReviewer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear()
+	for _, tc := range []struct {
+		window       int
+		selectFrame  string
+		mode, status string
+		image        bool
+	}{
+		{7, "discard", "if_changed", "baseline", false},
+		{7, "emit", "if_changed", "baseline", true},
+		{7, "return", "if_changed", "unchanged", false},
+		{7, "return", "always", "unchanged", true},
+		{8, "discard", "always", "baseline", false},
+		{7, "return", "if_changed", "unchanged", false},
+		{8, "return", "if_changed", "baseline", true},
+		{8, "reset", "if_changed", "baseline", true},
+		{12, "return", "always", "unavailable", false},
+	} {
+		if tc.selectFrame == "reset" {
+			reset := f.rpc(t, t.Context(), "tools/call", map[string]any{"name": "ui_reset", "arguments": map[string]any{}})
+			if !bytes.Contains(reset, []byte(`"reset":true`)) {
+				t.Fatal(string(reset))
+			}
+		}
+		before := len(fixtureCalls(t, marker))
+		code := fmt.Sprintf(`const v = await ui.window(42,%d).observe();
+try { await v.click("AXButton","Save",{visual:"invalid"}); } catch {}
+const result = await v.click("AXButton","Save",{visual:%q});
+const selection = %q;
+if(selection === "emit") ui.emit(result.content.find(p=>p.type==="image"));
+if(selection === "emit" || selection === "discard") return {visual_status:result.visual_status, content:result.content.filter(p=>p.type==="text")};
+return result;`, tc.window, tc.mode, tc.selectFrame)
+		raw := f.execute(t, code)
+		var reply struct {
+			IsError bool
+			Content []struct{ Type, Text, Data string }
+		}
+		if json.Unmarshal(raw, &reply) != nil || reply.IsError || len(reply.Content) == 0 {
+			t.Fatalf("window %d: %s", tc.window, raw)
+		}
+		var summary struct {
+			Value struct {
+				Status  string `json:"visual_status"`
+				Content []struct{ Type, Text string }
+			}
+			Receipts []uiDispatchReceipt
+		}
+		if err := json.Unmarshal([]byte(reply.Content[len(reply.Content)-1].Text), &summary); err != nil {
+			t.Fatal(err)
+		}
+		if summary.Value.Status != tc.status || len(summary.Value.Content) == 0 || summary.Value.Content[0].Text != "click sent" || len(summary.Receipts) != 2 || summary.Receipts[1].Method != "click" || summary.Receipts[1].Status != "confirmed" {
+			t.Fatalf("mode %s: %+v", tc.mode, summary)
+		}
+		var images []string
+		for _, part := range reply.Content {
+			if part.Type == "image" {
+				images = append(images, part.Data)
+			}
+		}
+		if tc.image && !slices.Equal(images, []string{visualFixturePNG}) || !tc.image && len(images) != 0 {
+			t.Fatalf("mode %s: unexpected images %v", tc.mode, images)
+		}
+		calls := fixtureCalls(t, marker)[before:]
+		if len(calls) != 3 || calls[0].Name != "get_window_state" || calls[1].Name != "click" || calls[1].Arguments["element_token"] != "s01:3" || calls[1].Arguments["visual"] != nil || calls[2].Name != "get_window_state" || calls[2].Arguments["include_screenshot"] != true {
+			t.Fatalf("unexpected driver calls: %v", calls)
+		}
+		for _, call := range calls {
+			if call.Arguments["pid"] != float64(42) || call.Arguments["window_id"] != float64(tc.window) || call.Arguments["session"] != "owned-session" {
+				t.Fatalf("unexpected target: %v", call)
+			}
+		}
+	}
+}
+
+func TestUIWindowVisualRetentionBudget(t *testing.T) {
+	u := &uiExecution{images: map[string]retainedImage{}, imageBytes: uiImageBudget - 200}
+	call := uiruntime.Call{Namespace: "computer", Method: "click", Arguments: json.RawMessage(`{"pid":42,"window_id":7,"visual":"if_changed"}`)}
+	capture := func(padding string) json.RawMessage {
+		raw, _ := json.Marshal(map[string]any{
+			"_window_frame": frameFingerprint{1, 1, "same"},
+			"content":       []map[string]string{{"type": "text", "text": "click sent"}, {"type": "image", "data": visualFixturePNG, "padding": padding}},
+		})
+		result, err := u.retainImages(raw, call)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	if got := capture(strings.Repeat("a", 200)); !bytes.Contains(got, []byte(`"visual_status":"unavailable"`)) || !bytes.Contains(got, []byte("click sent")) || len(u.images) != 0 {
+		t.Fatal(string(got))
+	}
+	if got := capture(""); !bytes.Contains(got, []byte(`"visual_status":"baseline"`)) || len(u.images) != 1 {
+		t.Fatal(string(got))
+	}
+}
+
+func TestUIWindowVisualRejectedOutputKeepsFirstFrame(t *testing.T) {
+	filler, _ := json.Marshal(map[string]any{"content": []map[string]string{{"type": "image", "data": strings.Repeat("a", 3*1024*1024)}}})
+	f := newUIRuntimeDriverFixture(t, false, "computer", []string{"click", "get_window_state"}, func(_ context.Context, name string, _ json.RawMessage) (json.RawMessage, error) {
+		if name == "get_window_state" {
+			return filler, nil
+		}
+		return json.RawMessage(`{"_window_frame":{"Width":1,"Height":1,"Pixels":"same"},"content":[{"type":"image","data":"frame"},{"type":"text","text":"click sent"}]}`), nil
+	})
+	clear, err := f.set.RegisterToolReviewer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear()
+	const click = `await ui.computer.click({pid:42,window_id:7,visual:'if_changed'})`
+	rejected := f.execute(t, `const padding=(await ui.computer.get_window_state({})).content[0];
+const result=`+click+`; ui.emit({content:[padding,padding,padding,padding,result.content[0]]});`)
+	if !bytes.Contains(rejected, []byte("expanded output exceeds")) || bytes.Contains(rejected, []byte(`"data":"frame"`)) {
+		t.Fatal("expected output budget refusal")
+	}
+	got := f.execute(t, "return "+click)
+	if !bytes.Contains(got, []byte(`"data":"frame"`)) || !bytes.Contains(got, []byte("baseline")) || !bytes.Contains(got, []byte("confirmed")) {
+		t.Fatal(string(got))
 	}
 }

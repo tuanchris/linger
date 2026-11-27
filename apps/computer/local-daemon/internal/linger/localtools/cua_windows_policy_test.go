@@ -3,6 +3,8 @@ package localtools
 import (
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -147,5 +149,51 @@ func TestWindowsRestore(t *testing.T) {
 	}
 	if err := windowsRestore("list_windows", 42, 9, never); err != nil || called {
 		t.Fatalf("list_windows: err %v, restore called %v", err, called)
+	}
+}
+
+func TestValidateWindowsOpenURL(t *testing.T) {
+	root := t.TempDir()
+	workDir := filepath.Join(root, "work")
+	homeDir := filepath.Join(root, "home")
+	outsideDir := filepath.Join(root, "outside")
+	for _, d := range []string{workDir, homeDir, outsideDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	workHTML := filepath.Join(workDir, "report.html")
+	homeHTML := filepath.Join(homeDir, "notes.html")
+	outsideHTML := filepath.Join(outsideDir, "other.html")
+	workExe := filepath.Join(workDir, "run.ps1")
+	for _, f := range []string{workHTML, homeHTML, outsideHTML, workExe} {
+		if err := os.WriteFile(f, []byte("ok"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, okURL := range []string{
+		"https://example.com/path?a=1",
+		"http://127.0.0.1:8080/demo",
+		testFileURL(workHTML),
+		testFileURL(homeHTML),
+	} {
+		if got, err := validateWindowsOpenURL(okURL, workDir, homeDir); err != nil || got == "" {
+			t.Fatalf("valid URL %q rejected: got=%q err=%v", okURL, got, err)
+		}
+	}
+
+	for _, badURL := range []string{
+		"",
+		"javascript:alert(1)",
+		"file://evil/share/a.html",
+		"https://example.com\nfoo",
+		testFileURL(outsideHTML),
+		testFileURL(workExe),
+		testFileURL(workHTML) + ":ads",
+	} {
+		if got, err := validateWindowsOpenURL(badURL, workDir, homeDir); err == nil {
+			t.Fatalf("invalid URL %q accepted as %q", badURL, got)
+		}
 	}
 }
