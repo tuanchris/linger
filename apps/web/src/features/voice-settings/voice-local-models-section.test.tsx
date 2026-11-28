@@ -212,4 +212,130 @@ describe("VoiceLocalModelsSection", () => {
       }),
     ).toBeInTheDocument();
   });
+
+  it("never shows two models as In use when switching away from a still-loaded model", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const whisper: TeamHubLocalSpeechModel = {
+      active: false,
+      commercial_notice: null,
+      disk_size_bytes: 601_882_624,
+      engine: "whisper.cpp",
+      gpu_supported: true,
+      id: "whisper-large-v3-turbo",
+      language_count: 99,
+      languages: ["auto"],
+      license: "MIT",
+      license_url: "https://example.com/license",
+      name: "Whisper Large v3 Turbo (Q5_0)",
+      quality_rating: "high-multilingual",
+      ram_estimate_bytes: 1_288_490_188,
+      state: "idle",
+      vram_estimate_bytes: 1_073_741_824,
+    };
+    const state: {
+      settings: {
+        keep_loaded_seconds: number;
+        language: string;
+        local_computer_id?: string | null;
+        local_model_id?: string | null;
+        silence_timeout_seconds: number;
+        speech_provider: "local" | "cloud" | "auto";
+        use_gpu: boolean;
+      };
+      view: TeamHubLocalSpeechView;
+    } = {
+      settings: {
+        keep_loaded_seconds: 900,
+        language: "auto",
+        local_computer_id: computerId,
+        local_model_id: "whisper-large-v3-turbo",
+        silence_timeout_seconds: 0,
+        speech_provider: "local",
+        use_gpu: true,
+      },
+      view: {
+        available: true,
+        computer: {
+          computer_id: computerId,
+          display_name: "Studio",
+          status: "online",
+        },
+        models: [senseVoice({ active: true, state: "loaded" }), whisper],
+        observed_at: "2026-11-28T10:00:00Z",
+        viewer_is_owner: true,
+      },
+    };
+    const settingsUpdates: unknown[] = [];
+    runtime.server
+      .on("GET", voicePolicyPath, () => ({
+        active_speech_provider: "local" as const,
+        local_speech_available: true,
+        local_speech_enabled: true,
+        local_speech_ready: true,
+        voice_available: true,
+        voice_media_supported: true,
+      }))
+      .on("GET", voiceSettingsPath, () => state.settings)
+      .on("PUT", voiceSettingsPath, ({ body }) => {
+        settingsUpdates.push(body);
+        state.settings = {
+          ...state.settings,
+          ...(body as Partial<typeof state.settings>),
+        };
+        return state.settings;
+      })
+      .on("GET", localSpeechPath, () => state.view)
+      .on("POST", localSpeechActionPath, ({ body }) =>
+        Response.json(
+          {
+            action: (body as { action: string }).action,
+            computer_id: computerId,
+            model_id: (body as { model_id?: string }).model_id,
+          },
+          { status: 202 },
+        ),
+      );
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <VoiceLocalModelsSection
+              compact
+              computerId={computerId}
+              tenantId={tenantId}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const senseRow = (
+      await screen.findByText("SenseVoice Small (INT8)")
+    ).closest("[data-speech-model]") as HTMLElement;
+    const whisperRow = screen
+      .getByText("Whisper Large v3 Turbo (Q5_0)")
+      .closest("[data-speech-model]") as HTMLElement;
+
+    expect(within(whisperRow).getAllByText("In use").length).toBeGreaterThan(0);
+    expect(within(senseRow).queryByText("In use")).not.toBeInTheDocument();
+    expect(within(senseRow).getByRole("button", { name: "Use" })).toBeEnabled();
+
+    // Deleting the currently selected model clears local_model_id so TeamHub can fall back.
+    fireEvent.click(
+      within(whisperRow).getByRole("button", {
+        name: "Delete Whisper Large v3 Turbo (Q5_0)",
+      }),
+    );
+    fireEvent.click(
+      within(await screen.findByRole("dialog")).getByRole("button", {
+        name: "Delete",
+      }),
+    );
+    await waitFor(() =>
+      expect(settingsUpdates).toContainEqual({ local_model_id: "" }),
+    );
+  });
 });

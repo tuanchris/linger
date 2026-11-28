@@ -40,6 +40,7 @@ import {
   localSpeechQueryOptions,
   refreshLocalComputerSpeech,
   refreshVoiceMediaPolicy,
+  updateVoiceSettings,
   voiceSettingsQueryKey,
   voiceSettingsQueryOptions,
 } from "./voice-settings-queries";
@@ -88,6 +89,10 @@ interface AcceptedSpeechAction {
 interface RequestedSpeechSnapshot {
   modelState: TeamHubLocalSpeechModel["state"] | undefined;
   observedAt: string | undefined;
+}
+
+function isDownloadedSpeechState(state: TeamHubLocalSpeechModel["state"]) {
+  return state === "idle" || state === "loading" || state === "loaded";
 }
 
 function requestedSpeechSnapshot(
@@ -197,6 +202,18 @@ export function VoiceLocalModelsSection({
           modelId: request.model_id,
           requestedFrom: context.requestedFrom,
         });
+      }
+      if (
+        request.action === "remove" &&
+        request.model_id &&
+        settings.local_model_id === request.model_id
+      ) {
+        void updateVoiceSettings(client, tenantId, { local_model_id: "" })
+          .then((updated) => {
+            queryClient.setQueryData(voiceSettingsQueryKey(tenantId), updated);
+            return refreshVoiceMediaPolicy(client, tenantId);
+          })
+          .catch(() => undefined);
       }
     },
     onSettled: () => {
@@ -449,6 +466,16 @@ export function VoiceLocalModelsSection({
   }
 
   const models = view?.models ?? [];
+  const explicitSelectedModelId =
+    selectedForLocal &&
+    settings.local_model_id &&
+    models.some(
+      (candidate) =>
+        candidate.id === settings.local_model_id &&
+        isDownloadedSpeechState(candidate.state),
+    )
+      ? settings.local_model_id
+      : null;
 
   return (
     <div className="space-y-3">
@@ -512,14 +539,11 @@ export function VoiceLocalModelsSection({
 
       <div className="space-y-2.5">
         {models.map((model) => {
-          const isSelected =
-            selectedForLocal &&
-            (model.active ||
-              (settings.local_model_id !== null &&
-                settings.local_model_id === model.id &&
-                (model.state === "idle" ||
-                  model.state === "loading" ||
-                  model.state === "loaded")));
+          const isSelected = selectedForLocal
+            ? explicitSelectedModelId !== null
+              ? model.id === explicitSelectedModelId
+              : model.active
+            : false;
           const pendingAction =
             pendingByModel?.modelId === model.id
               ? pendingByModel.action
@@ -652,7 +676,8 @@ function SpeechModelRow({
   const isIdle = model.state === "idle";
   const isFailed = model.state === "failed" && pendingAction !== "download";
   const isAbsent = model.state === "absent" && pendingAction !== "download";
-  const isInUse = isLoaded || (isSelected && (isIdle || isLoading));
+  const isDownloaded = isIdle || isLoaded;
+  const isInUse = isSelected && (isLoaded || isIdle || isLoading);
 
   const needsDisclosure = requiresLicenseDisclosure(model);
   const licenseName = formatLicenseDisplayName(model.license);
@@ -675,7 +700,7 @@ function SpeechModelRow({
       ? "bg-app-info"
       : isFailed
         ? "bg-app-danger"
-        : isIdle
+        : isDownloaded
           ? "bg-muted-foreground/60"
           : undefined;
 
@@ -692,7 +717,7 @@ function SpeechModelRow({
             ? t(m.statusLoading)
             : isInUse
               ? t(m.statusInUse)
-              : isIdle
+              : isDownloaded
                 ? t(m.statusDownloaded)
                 : isFailed
                   ? t(m.statusFailed)
@@ -795,7 +820,7 @@ function SpeechModelRow({
             </Button>
           ) : null}
 
-          {isIdle && !isInUse ? (
+          {isDownloaded && !isInUse ? (
             <>
               <Button
                 disabled={!canAct || pendingAction !== undefined}

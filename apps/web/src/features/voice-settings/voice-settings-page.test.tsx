@@ -439,6 +439,10 @@ describe("VoiceSettingsPage", () => {
     await screen.findByText("Whisper Large v3 Turbo (Q5_0)");
 
     // Toggle Use GPU off
+    const speechReadsBefore = fixture.runtime.server.requestsTo(
+      "GET",
+      localSpeechPath,
+    ).length;
     const gpuSwitch = screen.getByRole("switch", { name: "Use GPU" });
     expect(gpuSwitch).toBeChecked();
     fireEvent.click(gpuSwitch);
@@ -452,6 +456,11 @@ describe("VoiceSettingsPage", () => {
           use_gpu: false,
         }),
       ),
+    );
+    await waitFor(() =>
+      expect(
+        fixture.runtime.server.requestsTo("GET", localSpeechPath).length,
+      ).toBeGreaterThan(speechReadsBefore),
     );
 
     // Change Keep model loaded to Never unload (-1)
