@@ -328,9 +328,17 @@ def run_codex_turn(
             thread_config["mcp_servers"] = linux_mcp
         approval_policy = "never"
 
+    codex_env = os.environ.copy()
+    if sys.platform.startswith("linux"):
+        # Minimal Xvfb dbus sessions lack org.freedesktop.secrets; letting codex
+        # inherit DBUS_SESSION_BUS_ADDRESS can stall thread/start on keyring probing,
+        # while LingerHost and GTK fixtures keep it in their own processes for AT-SPI.
+        codex_env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+
     proc = subprocess.Popen(
         args,
         cwd=str(cwd),
+        env=codex_env,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
