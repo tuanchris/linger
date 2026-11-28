@@ -833,3 +833,80 @@ const result=`+click+`; ui.emit({content:[padding,padding,padding,padding,result
 		t.Fatal(string(got))
 	}
 }
+
+func TestUnifiedUIImplicitClickAtPreservesViewportOnJSThrowAndCompactsPNG(t *testing.T) {
+	noisyPNG := windowPNG(t)
+	var clickArgs []string
+	var shotCount atomic.Int32
+	names := []string{"browser_snapshot", "browser_take_screenshot", "browser_mouse_click_xy"}
+	f := newUIRuntimeDriverFixture(t, false, "browser", names, func(_ context.Context, name string, args json.RawMessage) (json.RawMessage, error) {
+		switch name {
+		case "browser_snapshot":
+			return json.RawMessage(`{"_meta":{"viewportObservation":"snap-1"},"content":[{"type":"text","text":"- button \"OK\" [ref=e1]"}]}`), nil
+		case "browser_take_screenshot":
+			n := shotCount.Add(1)
+			return json.Marshal(map[string]any{
+				"_meta":   map[string]any{"viewportObservation": fmt.Sprintf("frame-%d", n), "viewportPixels": true},
+				"content": []map[string]string{{"type": "image", "mimeType": "image/png", "data": noisyPNG}},
+			})
+		case "browser_mouse_click_xy":
+			clickArgs = append(clickArgs, string(args))
+			return json.RawMessage(`{"_meta":{"viewportObservation":"after-click"},"structuredContent":{"outcome":"confirmed"},"content":[{"type":"text","text":"clicked"}]}`), nil
+		default:
+			return nil, errors.New("unexpected " + name)
+		}
+	})
+	clear, err := f.set.RegisterToolReviewer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear()
+
+	// 1. Capture returns JPEG-compressed image smaller than the original PNG.
+	captured := f.execute(t, `const v = await ui.page(); return await v.capture();`)
+	var capReply struct {
+		IsError bool `json:"isError"`
+		Content []struct {
+			Type     string `json:"type"`
+			MimeType string `json:"mimeType"`
+			Data     string `json:"data"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(captured, &capReply); err != nil || capReply.IsError {
+		t.Fatalf("capture failed: %s (err=%v)", captured, err)
+	}
+	if len(capReply.Content) < 1 || capReply.Content[0].Type != "image" || capReply.Content[0].MimeType != "image/jpeg" || len(capReply.Content[0].Data) >= len(noisyPNG) {
+		t.Fatalf("expected JPEG-compressed browser capture smaller than %d bytes, got mime=%q len=%d", len(noisyPNG), capReply.Content[0].MimeType, len(capReply.Content[0].Data))
+	}
+
+	// 2. A pure JS throw before any browser dispatch resets state but keeps the delivered viewport observation valid.
+	thrown := f.execute(t, `null.property;`)
+	if !strings.Contains(string(thrown), `"state_reset":true`) {
+		t.Fatalf("expected state_reset on JS throw: %s", thrown)
+	}
+
+	// 3. Implicit ui.clickAt(x, y, {visual: 'always'}) works without manually shuttling viewportObservation.
+	clicked := f.execute(t, `return await ui.clickAt(12, 34, {visual: 'always'});`)
+	if strings.Contains(string(clicked), `"isError":true`) || len(clickArgs) != 1 || !strings.Contains(clickArgs[0], `"expectedObservation":"frame-1"`) {
+		t.Fatalf("implicit clickAt failed: reply=%s clickArgs=%v", clicked, clickArgs)
+	}
+
+	// 4. Calling await ui.page({viewportObservation: state.viewport}).clickAt(...) without extra parens also works.
+	clicked2 := f.execute(t, `return await ui.page({viewportObservation: state.viewport}).clickAt(56, 78);`)
+	if strings.Contains(string(clicked2), `"isError":true`) || len(clickArgs) != 2 || !strings.Contains(clickArgs[1], `"expectedObservation":"frame-2"`) {
+		t.Fatalf("page({viewportObservation}).clickAt failed: reply=%s clickArgs=%v", clicked2, clickArgs)
+	}
+
+	// 5. After consumption (no new delivered capture), implicit clickAt is rejected before dispatch.
+	expired := f.execute(t, `return await ui.clickAt(1, 2);`)
+	if !strings.Contains(string(expired), "observation expired") || len(clickArgs) != 2 {
+		t.Fatalf("consumed viewport authorized second click: reply=%s clickArgs=%v", expired, clickArgs)
+	}
+
+	// 6. Security invariant: an undelivered capture from a failed script must NOT authorize clickAt.
+	_ = f.execute(t, `const v = await ui.page(); await v.capture(); throw new Error("never delivered");`)
+	undelivered := f.execute(t, `return await ui.clickAt(1, 2);`)
+	if !strings.Contains(string(undelivered), "observation expired") || len(clickArgs) != 2 {
+		t.Fatalf("undelivered capture authorized click: reply=%s clickArgs=%v", undelivered, clickArgs)
+	}
+}

@@ -213,6 +213,44 @@ func (s *snapshotRows) unpressable(token string) bool {
 	return !strings.Contains(actions, "press")
 }
 
+// hasBaseline reports whether (pid, window) has a recorded snapshot on this
+// connection, so a post-input read can safely request since: "latest".
+func (s *snapshotRows) hasBaseline(pid, window any) bool {
+	if s == nil {
+		return false
+	}
+	key := windowSnapshotKey(pid, window)
+	if key == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current, ok := s.current[key]
+	return ok && current.id != ""
+}
+
+func windowSnapshotKey(pid, window any) string {
+	p, okP := asFloat64(pid)
+	w, okW := asFloat64(window)
+	if !okP || !okW {
+		return ""
+	}
+	return fmt.Sprintf("%g:%g", p, w)
+}
+
+func asFloat64(value any) (float64, bool) {
+	switch v := value.(type) {
+	case float64:
+		return v, true
+	case int:
+		return float64(v), true
+	case int64:
+		return float64(v), true
+	default:
+		return 0, false
+	}
+}
+
 // carry returns the token on the current snapshot of its window, or the
 // token itself.
 func (s *snapshotRows) carry(token string) string {

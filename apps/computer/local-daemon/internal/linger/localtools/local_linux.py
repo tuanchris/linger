@@ -248,6 +248,8 @@ ACTIONABLE = {
 TEXT_CAP, ELEMENT_CAP = 300, 250
 MENU_ROLES = ("menu", "menu item", "check menu item")
 DOCUMENT_ROLES = ("document web", "document frame")
+STATIC_TEXT_ROLES = frozenset(("label", "text"))
+WRAPPER_ROLES = frozenset(("panel", "filler", "grouping", "section", "box", "viewport", "scroll pane"))
 # A request carries a value and the field's current value in one 64 KiB
 # argument, and JSON can double each of them.
 VALUE_CAP = 16000
@@ -265,12 +267,77 @@ def child_label(node, depth=0):
     return ""
 
 
+def _redundant_actionable_text(node, role, name):
+    """Report whether a plain static text/label leaf repeats an enclosing
+    actionable control's name through transparent wrapper containers."""
+    if role not in STATIC_TEXT_ROLES or not name:
+        return False
+    ancestor = node.parent
+    hops = 0
+    while ancestor is not None and hops < 4:
+        anc_role = ancestor.getRoleName()
+        if anc_role in ACTIONABLE:
+            anc_name = ancestor.name or child_label(ancestor)
+            return anc_name == name
+        if anc_role not in WRAPPER_ROLES:
+            return False
+        ancestor = ancestor.parent
+        hops += 1
+    return False
+
+
+def _is_plain_static_text(item):
+    return (
+        item.get("role") in STATIC_TEXT_ROLES
+        and not item.get("editable")
+        and "value" not in item
+        and not item.get("states")
+    )
+
+
+def _parent_container_key(item):
+    ref = item.get("ref")
+    if not isinstance(ref, dict):
+        return None
+    path = ref.get("path", "")
+    parent_path = path.rsplit("/", 1)[0] if "/" in path else ""
+    return (ref.get("bus"), ref.get("window"), parent_path)
+
+
+def compact_elements(elements):
+    """Deduplicate redundant static text leaves and merge adjacent plain static
+    text leaves in the same container while preserving all interactive,
+    editable, valued, and stateful controls verbatim."""
+    compacted = []
+    for item in elements:
+        if not _is_plain_static_text(item):
+            compacted.append(item)
+            continue
+        text = " ".join(item.get("name", "").split())
+        if not text:
+            continue
+        if compacted:
+            prev = compacted[-1]
+            prev_text = " ".join(prev.get("name", "").split())
+            if prev_text == text:
+                continue
+            if _is_plain_static_text(prev) and _parent_container_key(prev) == _parent_container_key(item):
+                combined = prev["name"].rstrip() + " " + text
+                if len(combined) <= TEXT_CAP:
+                    compacted[-1] = {**prev, "name": combined}
+                    continue
+        compacted.append(item)
+    return compacted
+
+
 def element(node, ref):
     role, name = node.getRoleName(), node.name
     state = node.getState()
     parent = node.parent
     if role == "label" and parent is not None and parent.getRoleName() in ACTIONABLE:
         return None  # Already the name of its control.
+    if not state.contains(pyatspi.STATE_EDITABLE) and _redundant_actionable_text(node, role, name):
+        return None  # Already carried by an enclosing actionable control.
     if not name and role in ACTIONABLE and role != "terminal":
         name = child_label(node)
         if not name and not state.contains(pyatspi.STATE_EDITABLE):
@@ -397,7 +464,7 @@ def main(request):
             candidates.append(candidate)
         return {"id": str(uuid.uuid4()), "target": request["target"], "window_ref": reference(frame), "window": frame.name, "focused": focused(nodes), "state_text": "\n".join(state), "candidates": candidates}
     if request["kind"] == "state":
-        elements, omitted = [], 0
+        collected = []
         for node in nodes:
             # Disabled controls stay listed so the Agent knows they exist.
             if node is frame or not node.getState().contains(pyatspi.STATE_SHOWING):
@@ -405,10 +472,10 @@ def main(request):
             item = element(node, reference(node))
             if item is None:
                 continue
-            if len(elements) >= ELEMENT_CAP:
-                omitted += 1
-                continue
-            elements.append(item)
+            collected.append(item)
+        compacted = compact_elements(collected)
+        omitted = max(0, len(compacted) - ELEMENT_CAP)
+        elements = compacted[:ELEMENT_CAP]
         # A page still loading has a busy document, or, while the browser waits
         # for the server, a shown tab frame with no document yet. Reading it
         # now would show the page before it.

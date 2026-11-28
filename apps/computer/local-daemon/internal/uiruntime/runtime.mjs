@@ -80,6 +80,8 @@ const bridgeBytecode = compiler.compile(`(() => {
   let queue = [], outputs = [], outputSize = 0, next = 0;
   let active = false, completed = false, finalValue = null, failure = '', epoch = 0;
   const maxCalls = ${limits.maxCalls}, maxOutput = ${limits.maxOutputBytes}, maxFrame = ${limits.maxProtocolBytes};
+  const pasteModifier = ${JSON.stringify(limits.platform === "darwin" ? "cmd" : "ctrl")};
+  const windowRowCaches = new Map();
   const clone = value => {
     const text = stringify(value);
     if (text === undefined) return null;
@@ -122,163 +124,306 @@ const bridgeBytecode = compiler.compile(`(() => {
     }
   });
   const formatCandidates = items => items.length ? ' Available controls: ' + items.slice(0, 15).join(', ') + (items.length > 15 ? ' (+' + (items.length - 15) + ' more)' : '') : '';
-  const resolveWindowToken = (text, role, name) => {
-    const stamp = /^.*?\\bsnapshot_id=(s[0-9a-f]+)\\b/.exec(text);
-    const isDiff = /\\bsince_status=diff\\b/.test(text);
-    const rows = [];
-    const candidates = [];
-    for (const line of text.split('\\n')) {
-      const match = /^\\s*(?:([-+~])\\s+)?\\[(\\d+)\\]\\s+([^\\s"]+)\\s+("(?:[^"\\\\]|\\\\.)*")(?=\\s|$)/.exec(line);
-      if (!match) continue;
-      if (isDiff && match[1] === '-') continue;
-      if (candidates.length < 20) candidates.push(match[3] + ' ' + match[4]);
-      if (match[3] === role && match[4] === stringify(name)) rows.push(match[2]);
+  const isDirectPageRef = value => typeof value === 'string' && /^e\\d+$/.test(value);
+  const isNumericIndex = value => (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) || (typeof value === 'string' && /^\\d+$/.test(value));
+  const extractSnapshotLines = text => {
+    const raw = text.split('\\n');
+    if (!/^### Snapshot\\n\`\`\`yaml\\n/m.test(text)) return raw;
+    const out = [];
+    let sawHeader = false, inYaml = false;
+    for (const line of raw) {
+      if (!inYaml) {
+        if (line === '### Snapshot') { sawHeader = true; continue; }
+        if (sawHeader && line === '\`\`\`yaml') { inYaml = true; sawHeader = false; continue; }
+        sawHeader = false;
+        continue;
+      }
+      if (line === '\`\`\`') { inYaml = false; continue; }
+      out.push(line);
     }
-    if (!stamp || rows.length !== 1) throw new Error((rows.length > 1 ? 'Several controls match ' : 'No control matches ') + role + ' ' + stringify(name) + '; copy the role and the quoted name exactly from v.text.' + formatCandidates(candidates));
-    return stamp[1] + ':' + rows[0];
+    return out;
   };
-  const makeUI = owner => Object.freeze({
-    computer: namespace(owner, 'computer'), browser: namespace(owner, 'browser'),
+  const parseWindowView = (cacheKey, text) => {
+    const stamp = /^.*?\\bsnapshot_id=(s[0-9a-f]+)\\b/.exec(text);
+    const snapshotId = stamp ? stamp[1] : '';
+    const isNoChange = /\\bsince_status=no_change\\b|\\bno change since\\b/i.test(text);
+    const isDiff = /\\bsince_status=diff\\b/.test(text) || (/^since\\s+s[0-9a-f]+:/m.test(text) && !isNoChange);
+    const reindexed = /^reindexed:/m.test(text);
+    const prev = windowRowCaches.get(cacheKey);
+    let rows;
+    if (isNoChange && prev && prev.rows.size > 0) {
+      rows = new Map(prev.rows);
+    } else {
+      rows = (isDiff && !reindexed && prev && prev.rows.size > 0) ? new Map(prev.rows) : new Map();
+      for (const line of text.split('\\n')) {
+        const match = /^\\s*(?:([-+~])\\s+)?\\[(\\d+)\\]\\s+([^\\s"]+)(?:\\s+("(?:[^"\\\\]|\\\\.)*"))?(?=\\s|$)/.exec(line);
+        if (!match) continue;
+        if (isDiff && match[1] === '-') {
+          rows.delete(match[2]);
+          continue;
+        }
+        rows.set(match[2], { role: match[3], quotedName: match[4] || '' });
+      }
+    }
+    if (snapshotId) windowRowCaches.set(cacheKey, { snapshotId, rows: new Map(rows) });
+    return { snapshotId, rows };
+  };
+  const resolveWindowTarget = (snapshotId, rows, targetOrRole, name) => {
+    if (!snapshotId) throw new Error('Window snapshot_id unavailable; observe again.');
+    if (name === undefined && isNumericIndex(targetOrRole)) {
+      const idx = String(targetOrRole);
+      if (!rows.has(idx)) {
+        const candidates = [];
+        for (const [id, entry] of rows.entries()) {
+          if (candidates.length >= 20) break;
+          candidates.push('[' + id + '] ' + entry.role + (entry.quotedName ? ' ' + entry.quotedName : ''));
+        }
+        throw new Error('No control with index [' + idx + '] in current window observation; inspect v.text or call v.observe().' + formatCandidates(candidates));
+      }
+      return snapshotId + ':' + idx;
+    }
+    const matched = [];
+    const candidates = [];
+    const wanted = stringify(name);
+    for (const [id, entry] of rows.entries()) {
+      if (candidates.length < 20 && entry.quotedName) candidates.push(entry.role + ' ' + entry.quotedName);
+      if (entry.role === targetOrRole && entry.quotedName === wanted) matched.push(id);
+    }
+    if (matched.length !== 1) throw new Error((matched.length > 1 ? 'Several controls match ' : 'No control matches ') + targetOrRole + ' ' + wanted + '; copy the role and the quoted name exactly from v.text.' + formatCandidates(candidates));
+    return snapshotId + ':' + matched[0];
+  };
+  const makeUI = owner => {
+    const b = namespace(owner, 'browser');
+    const c = namespace(owner, 'computer');
+    const textOf = result => result.content.filter(part => part.type === 'text').map(part => part.text).join('\\n');
+    const verifyPageRef = (snapshot, ref) => {
+      if (!isDirectPageRef(ref)) throw new Error('Expected a ref such as "e4" from v.text');
+      const needle = '[ref=' + ref + ']';
+      const lines = extractSnapshotLines(textOf(snapshot));
+      if (lines.some(line => line.includes(needle)) || (snapshot._meta?.inlineGenericRows ?? []).some(row => row.includes(needle)))
+        return ref;
+      throw new Error('Ref ' + ref + ' is not in the current snapshot; observe again or copy a ref from v.text.');
+    };
+    const buildPageView = (snapshot, revision, ui) => {
+      const read = async () => {
+        const pending = b.snapshot({});
+        const nextRevision = revisions.browser;
+        return buildPageView(await pending, nextRevision, ui);
+      };
+      const snapshotText = ui.text(snapshot);
+      const observedURL = extractPageURL(snapshotText);
+      if (observedURL) lastPageURL = observedURL;
+      const checkRevision = () => {
+        if (revision !== revisions.browser) throw new Error('This page view is stale: a newer browser call (another ui.page() or ui.browser.*) replaced it; act on the latest view');
+      };
+      const expectedObservation = snapshot._meta?.viewportObservation;
+      const resolveTarget = (roleOrRef, name) => (name === undefined && isDirectPageRef(roleOrRef))
+        ? verifyPageRef(snapshot, roleOrRef)
+        : ui.ref(snapshot, roleOrRef, name);
+      const capture = async () => {
+        checkRevision();
+        if (!expectedObservation) throw new Error('Capture requires a current viewport observation');
+        const pending = b.take_screenshot({type: 'png', expectedObservation});
+        const nextRevision = revisions.browser;
+        const frame = await pending;
+        if (nextRevision !== revisions.browser || !frame._meta?.viewportObservation || !frame.content.some(p => p.type === 'image'))
+          throw new Error('Viewport capture unavailable; observe again');
+        const nextSnapshot = {...snapshot, _meta: {...snapshot._meta, viewportObservation: frame._meta.viewportObservation}};
+        return Object.freeze({...frame, ...buildPageView(nextSnapshot, nextRevision, ui)});
+      };
+      const clickAt = async (x, y, {visual} = {}) => {
+        checkRevision();
+        if (!Number.isSafeInteger(x) || x < 0 || !Number.isSafeInteger(y) || y < 0)
+          throw new Error('Click requires nonnegative integer CSS coordinates');
+        if (visual !== undefined && visual !== 'always') throw new Error('Unsupported viewport visual mode');
+        const args = expectedObservation ? {x, y, expectedObservation} : {x, y};
+        const pending = b.mouse_click_xy(args);
+        const nextRevision = revisions.browser;
+        const receipt = await pending;
+        const next = buildPageView(receipt, nextRevision, ui);
+        if (receipt._meta?.viewportObservation && nextRevision === revisions.browser) {
+          if (!visual) return Object.freeze({...receipt, ...next});
+          try {
+            return await next.capture();
+          } catch (error) {
+            return Object.freeze({...receipt, text: next.text, visual_status: 'unavailable', visual_error: errorText(error)});
+          }
+        }
+        return Object.freeze({...receipt, text: next.text, visual_status: 'unavailable'});
+      };
+      const act = async (method, argumentsForView) => {
+        checkRevision();
+        const pending = b[method](argumentsForView());
+        const nextRevision = revisions.browser;
+        const result = await pending;
+        if (nextRevision !== revisions.browser) throw new Error('Page changed during action; observe again');
+        // Some Playwright actions return delivery only. Read once, without replaying the input.
+        const next = result.content?.some(p => p.type === 'text' && /^### Snapshot\\n\`\`\`yaml\\n/m.test(p.text))
+          ? buildPageView(result, nextRevision, ui) : await read();
+        return Object.freeze({...result, ...next});
+      };
+      return Object.freeze({
+        text: snapshotText,
+        observe: read,
+        capture,
+        clickAt,
+        screenshot: opts => b.take_screenshot(opts || {}),
+        click: (roleOrRef, name) => act('click', () => ({target: resolveTarget(roleOrRef, name)})),
+        hover: (roleOrRef, name) => act('hover', () => ({target: resolveTarget(roleOrRef, name)})),
+        type: (roleOrRef, nameOrText, maybeText) => act('type', () => {
+          if (maybeText === undefined && isDirectPageRef(roleOrRef)) {
+            return {target: verifyPageRef(snapshot, roleOrRef), text: String(nameOrText)};
+          }
+          return {target: ui.ref(snapshot, roleOrRef, nameOrText), text: maybeText};
+        }),
+        select: (roleOrRef, nameOrValues, maybeValues) => act('select_option', () => {
+          if (maybeValues === undefined && isDirectPageRef(roleOrRef)) {
+            return {target: verifyPageRef(snapshot, roleOrRef), values: nameOrValues};
+          }
+          return {target: ui.ref(snapshot, roleOrRef, nameOrValues), values: maybeValues};
+        }),
+        press: key => act('press_key', () => {
+          if (typeof key !== 'string' || !key) throw new Error('press requires a non-empty key name');
+          return {key};
+        }),
+        scroll: (deltaY = 500) => act('mouse_wheel', () => {
+          if (deltaY && typeof deltaY === 'object') {
+            const dx = deltaY.deltaX ?? 0, dy = deltaY.deltaY ?? 500;
+            if (typeof dx !== 'number' || !Number.isFinite(dx) || typeof dy !== 'number' || !Number.isFinite(dy))
+              throw new Error('scroll requires finite numeric deltas');
+            return {deltaX: dx, deltaY: dy};
+          }
+          if (typeof deltaY !== 'number' || !Number.isFinite(deltaY))
+            throw new Error('scroll requires a finite numeric deltaY');
+          return {deltaX: 0, deltaY};
+        }),
+        drag: (fromRef, toRef) => act('drag', () => ({
+          startTarget: verifyPageRef(snapshot, fromRef),
+          endTarget: verifyPageRef(snapshot, toRef),
+        })),
+        fill: fields => act('fill_form', () => {
+          if (!Array.isArray(fields) || !fields.length) throw new Error('Expected at least one form field');
+          const targets = new Set();
+          return {fields: fields.map(({type, name, value}) => {
+            const target = ui.ref(snapshot, type, name);
+            if (targets.has(target)) throw new Error('Form field appears more than once');
+            targets.add(target);
+            return {target, type, name, value};
+          })};
+        }),
+      });
+    };
+    return Object.freeze({
+    computer: c, browser: b,
     text(result) {
-      return result.content.filter(part => part.type === 'text').map(part => part.text).join('\\n');
+      return textOf(result);
     },
     ref(snapshot, role, name) {
       const prefix = '- ' + role + ' ' + stringify(name) + ' ';
       const refs = [];
       const candidates = [];
-      if (role === 'generic' && typeof name === 'string' && name.length) {
-        for (const row of snapshot._meta?.inlineGenericRows ?? []) {
+      const pointerGenericMatches = [];
+      const hasInlineGenericMeta = Array.isArray(snapshot._meta?.inlineGenericRows);
+      if (hasInlineGenericMeta && typeof name === 'string' && name.length) {
+        for (const row of snapshot._meta.inlineGenericRows) {
           const match = /^- generic (?:\\[[^\\]]+\\] )*?\\[ref=([a-zA-Z0-9_-]+)\\] \\[cursor=pointer\\]: (.+)$/.exec(row);
-          if (match) {
-            if (candidates.length < 20) candidates.push('generic ' + (match[2].startsWith('"') ? match[2] : stringify(match[2])));
-            if (match[2].startsWith('"') ? match[2] === stringify(name) : match[2] === name)
-              refs.push(match[1]);
+          if (!match) continue;
+          const label = match[2];
+          if (candidates.length < 20) candidates.push('generic ' + (label.startsWith('"') ? label : stringify(label)));
+          if (label.startsWith('"') ? label === stringify(name) : label === name) {
+            pointerGenericMatches.push(match[1]);
+            if (role === 'generic') refs.push(match[1]);
           }
         }
       }
-      for (const line of this.text(snapshot).split('\\n')) {
+      for (const line of extractSnapshotLines(this.text(snapshot))) {
         let row = line.trimStart();
         // Playwright quotes an entire YAML key when a name contains e.g. ": " or " #".
         if (row.startsWith("- '")) {
           const quoted = /^- '((?:[^']|'')*)'(?=:|$)/.exec(row);
           if (!quoted) continue;
-          row = '- ' + quoted[1].replace(/''/g, "'");
+          row = '- ' + quoted[1].replace(/''/g, "'") + row.slice(quoted[0].length);
         }
         if (candidates.length < 20) {
           const cand = /^- ([^\\s"]+) ("(?:[^"\\\\]|\\\\.)*") (?:\\[[^\\]\\n]*\\] )*\\[ref=[a-zA-Z0-9_-]+\\]/.exec(row);
           if (cand) candidates.push(cand[1] + ' ' + cand[2]);
         }
-        if (!row.startsWith(prefix)) continue;
-        const match = /^((?:\\[[^\\]\\n]*\\] )*)\\[ref=([a-zA-Z0-9_-]+)\\](?=[: \\t]|$)/.exec(row.slice(prefix.length));
-        if (match) refs.push(match[2]);
+        if (row.startsWith(prefix)) {
+          const match = /^(?:\\[[^\\]\\n]*\\] )*\\[ref=([a-zA-Z0-9_-]+)\\](?=(?: \\[[^\\]\\n]*\\])*[: \\t]|$)/.exec(row.slice(prefix.length));
+          if (match) { refs.push(match[1]); continue; }
+        }
+        if (name === '' && row.startsWith('- ' + role + ' [')) {
+          const match = /^(?:\\[[^\\]\\n]*\\] )*\\[ref=([a-zA-Z0-9_-]+)\\](?=(?: \\[[^\\]\\n]*\\])*[: \\t]|$)/.exec(row.slice(role.length + 3));
+          if (match) { refs.push(match[1]); continue; }
+        }
+        if (typeof name === 'string' && name.length) {
+          const inline = /^- ([^\\s"]+) ((?:\\[[^\\]\\n]*\\] )*)\\[ref=([a-zA-Z0-9_-]+)\\]((?: \\[[^\\]\\n]*\\])*): (.+)$/.exec(row);
+          if (inline) {
+            const inlineRole = inline[1], attrs = inline[2] + inline[4], inlineRef = inline[3], label = inline[5];
+            const isPointerGeneric = inlineRole === 'generic' && attrs.includes('[cursor=pointer]');
+            if (!(isPointerGeneric && hasInlineGenericMeta) && candidates.length < 20) {
+              candidates.push(inlineRole + ' ' + (label.startsWith('"') ? label : stringify(label)));
+            }
+            const labelMatch = label.startsWith('"') ? label === stringify(name) : label === name;
+            if (labelMatch) {
+              if (inlineRole === role && !(isPointerGeneric && hasInlineGenericMeta)) refs.push(inlineRef);
+              if (isPointerGeneric && !hasInlineGenericMeta) pointerGenericMatches.push(inlineRef);
+            }
+          }
+        }
+      }
+      if (refs.length === 0 && role === 'button' && pointerGenericMatches.length === 1) {
+        return pointerGenericMatches[0];
       }
       if (refs.length !== 1) throw new Error((refs.length ? 'Several controls match ' : 'No control matches ') + role + ' ' + stringify(name) + '; copy the role and the quoted name exactly from a line such as - button "Save" [ref=e4] in v.text.' + formatCandidates(candidates));
       return refs[0];
     },
-    async page(url, opts) {
+    clickAt(x, y, opts) {
+      const saved = buildPageView({_meta: {}, content: []}, revisions.browser, this);
+      return saved.clickAt(x, y, opts);
+    },
+    page(url, opts) {
       const ui = this;
-      const b = ui.browser;
-      const read = async () => {
-        const pending = b.snapshot({});
-        const revision = revisions.browser;
-        return view(await pending, revision);
-      };
-      const view = (snapshot, revision) => {
-        const snapshotText = ui.text(snapshot);
-        const observedURL = extractPageURL(snapshotText);
-        if (observedURL) lastPageURL = observedURL;
-        const checkRevision = () => {
-          if (revision !== revisions.browser) throw new Error('This page view is stale: a newer browser call (another ui.page() or ui.browser.*) replaced it; act on the latest view');
+      // Resume coordinate input from a delivered frame without replacing it with a snapshot.
+      // Attach clickAt to both the returned Promise and resolved handle so both
+      // await ui.page({viewportObservation}).clickAt(...) and
+      // (await ui.page({viewportObservation})).clickAt(...) work.
+      if (url && typeof url === 'object' && 'viewportObservation' in url) {
+        const meta = typeof url.viewportObservation === 'string' && url.viewportObservation ? {viewportObservation: url.viewportObservation} : {};
+        const saved = buildPageView({_meta: meta, content: []}, revisions.browser, ui);
+        const handle = Object.freeze({clickAt: saved.clickAt});
+        const promise = Promise.resolve(handle);
+        promise.clickAt = saved.clickAt;
+        return promise;
+      }
+      return (async () => {
+        const read = async () => {
+          const pending = b.snapshot({});
+          const revision = revisions.browser;
+          return buildPageView(await pending, revision, ui);
         };
-        const expectedObservation = snapshot._meta?.viewportObservation;
-        const capture = async () => {
-          checkRevision();
-          if (!expectedObservation) throw new Error('Capture requires a current viewport observation');
-          const pending = b.take_screenshot({type: 'png', expectedObservation});
-          const nextRevision = revisions.browser;
-          const frame = await pending;
-          if (nextRevision !== revisions.browser || !frame._meta?.viewportObservation || !frame.content.some(p => p.type === 'image'))
-            throw new Error('Viewport capture unavailable; observe again');
-          const nextSnapshot = {...snapshot, _meta: {...snapshot._meta, viewportObservation: frame._meta.viewportObservation}};
-          return Object.freeze({...frame, ...view(nextSnapshot, nextRevision)});
-        };
-        const clickAt = async (x, y, {visual} = {}) => {
-          checkRevision();
-          if (!expectedObservation || !Number.isSafeInteger(x) || x < 0 || !Number.isSafeInteger(y) || y < 0)
-            throw new Error('Click requires a current viewport observation and nonnegative integer CSS coordinates');
-          if (visual !== undefined && visual !== 'always') throw new Error('Unsupported viewport visual mode');
-          const pending = b.mouse_click_xy({x, y, expectedObservation});
-          const nextRevision = revisions.browser;
-          const receipt = await pending;
-          const next = view(receipt, nextRevision);
-          if (receipt._meta?.viewportObservation && nextRevision === revisions.browser) {
-            if (!visual) return Object.freeze({...receipt, ...next});
-            try {
-              return await next.capture();
-            } catch (error) {
-              return Object.freeze({...receipt, text: next.text, visual_status: 'unavailable', visual_error: errorText(error)});
-            }
+        if (typeof url === 'string') {
+          const target = url.trim();
+          const forceReload = Boolean(opts && typeof opts === 'object' && opts.reload === true);
+          const isHTTP = /^https?:\\/\\//i.test(target);
+          if (!forceReload && isHTTP && target && lastPageURL && lastPageURL === target) {
+            const current = await read();
+            if (extractPageURL(current.text) === target) return current;
           }
-          return Object.freeze({...receipt, text: next.text, visual_status: 'unavailable'});
-        };
-        const act = async (method, argumentsForView) => {
-          checkRevision();
-          const pending = b[method](argumentsForView());
-          const nextRevision = revisions.browser;
-          const result = await pending;
-          if (nextRevision !== revisions.browser) throw new Error('Page changed during action; observe again');
-          // Some Playwright actions return delivery only. Read once, without replaying the input.
-          const next = result.content?.some(p => p.type === 'text' && /^### Snapshot\\n\`\`\`yaml\\n/m.test(p.text))
-            ? view(result, nextRevision) : await read();
-          return Object.freeze({...result, ...next});
-        };
-        return Object.freeze({
-          text: snapshotText,
-          observe: read,
-          capture,
-          clickAt,
-          screenshot: opts => b.take_screenshot(opts || {}),
-          click: (role, name) => act('click', () => ({target: ui.ref(snapshot, role, name)})),
-          type: (role, name, text) => act('type', () => ({target: ui.ref(snapshot, role, name), text})),
-          select: (role, name, values) => act('select_option', () => ({target: ui.ref(snapshot, role, name), values})),
-          fill: fields => act('fill_form', () => {
-            if (!Array.isArray(fields) || !fields.length) throw new Error('Expected at least one form field');
-            const targets = new Set();
-            return {fields: fields.map(({type, name, value}) => {
-              const target = ui.ref(snapshot, type, name);
-              if (targets.has(target)) throw new Error('Form field appears more than once');
-              targets.add(target);
-              return {target, type, name, value};
-            })};
-          }),
-        });
-      };
-      // Resume only coordinate input from a delivered frame without replacing it with a snapshot.
-      if (url && typeof url === 'object' && typeof url.viewportObservation === 'string') {
-        const saved = view({_meta: {viewportObservation: url.viewportObservation}, content: []}, revisions.browser);
-        return Object.freeze({clickAt: saved.clickAt});
-      }
-      if (typeof url === 'string') {
-        const target = url.trim();
-        const forceReload = Boolean(opts && typeof opts === 'object' && opts.reload === true);
-        const isHTTP = /^https?:\\/\\//i.test(target);
-        if (!forceReload && isHTTP && target && lastPageURL && lastPageURL === target) {
-          const current = await read();
-          if (extractPageURL(current.text) === target) return current;
+          await b.navigate({url: target});
+          lastPageURL = isHTTP ? target : '';
+        } else if (url !== undefined) {
+          await b.navigate({url});
         }
-        await b.navigate({url: target});
-        lastPageURL = isHTTP ? target : '';
-      } else if (url !== undefined) {
-        await b.navigate({url});
-      }
-      // Return the observed page itself: scripts read v.text right after
-      // navigating, and every view can observe again.
-      return read();
+        // Return the observed page itself: scripts read v.text right after
+        // navigating, and every view can observe again.
+        return read();
+      })();
     },
     window(pid, window_id) {
-      const c = this.computer;
       if (!Number.isSafeInteger(pid) || pid <= 0 || !Number.isSafeInteger(window_id) || window_id <= 0)
         throw new Error('A window requires positive numeric process and window identifiers');
+      const cacheKey = pid + ':' + window_id;
       const observe = async opts => {
         const extra = opts && typeof opts === 'object' ? opts : {};
         const pending = c.get_window_state({...extra, pid, window_id});
@@ -289,6 +434,7 @@ const bridgeBytecode = compiler.compile(`(() => {
         const prefix = 'window_id=' + window_id + ' pid=' + pid + ' ';
         const state = result.content?.find(part => part.type === 'text' && part.text.startsWith(prefix));
         const text = state?.text ?? 'Window tree unavailable; inspect the result or observe again.';
+        const parsed = state ? parseWindowView(cacheKey, text) : { snapshotId: '', rows: new Map() };
         const send = async (method, buildArgs) => {
           if (revision !== revisions.computer) throw new Error('Window observation expired; observe again');
           const pending = c[method](buildArgs());
@@ -300,14 +446,37 @@ const bridgeBytecode = compiler.compile(`(() => {
           text,
           observe,
           screenshot: () => c.get_window_state({pid, window_id, include_screenshot: true, include_accessibility_tree: false, display_only: true}),
-          click: (role, name, {visual} = {}) => send('click', () => {
+          click: (roleOrIdx, nameOrOpts, maybeOpts) => send('click', () => {
+            const byIndex = isNumericIndex(roleOrIdx) && (nameOrOpts === undefined || typeof nameOrOpts === 'object');
+            const {visual} = (byIndex ? nameOrOpts : maybeOpts) || {};
             if (visual !== undefined && visual !== 'always' && visual !== 'if_changed')
               throw new Error('Unsupported window visual mode; use always or if_changed');
-            const args = {pid, window_id, element_token: resolveWindowToken(text, role, name)};
+            const token = byIndex
+              ? resolveWindowTarget(parsed.snapshotId, parsed.rows, roleOrIdx)
+              : resolveWindowTarget(parsed.snapshotId, parsed.rows, roleOrIdx, nameOrOpts);
+            const args = {pid, window_id, element_token: token};
             if (visual !== undefined) args.visual = visual;
             return args;
           }),
-          type: (role, name, value) => send('type_text', () => ({pid, window_id, element_token: resolveWindowToken(text, role, name), text: String(value)})),
+          type: (roleOrIdx, nameOrValue, maybeValue) => send('type_text', () => {
+            if (maybeValue === undefined && isNumericIndex(roleOrIdx)) {
+              return {pid, window_id, element_token: resolveWindowTarget(parsed.snapshotId, parsed.rows, roleOrIdx), text: String(nameOrValue)};
+            }
+            return {pid, window_id, element_token: resolveWindowTarget(parsed.snapshotId, parsed.rows, roleOrIdx, nameOrValue), text: String(maybeValue)};
+          }),
+          setValue: (roleOrIdx, nameOrValue, maybeValue) => send('set_value', () => {
+            if (maybeValue === undefined && isNumericIndex(roleOrIdx)) {
+              return {pid, window_id, element_token: resolveWindowTarget(parsed.snapshotId, parsed.rows, roleOrIdx), value: nameOrValue};
+            }
+            return {pid, window_id, element_token: resolveWindowTarget(parsed.snapshotId, parsed.rows, roleOrIdx, nameOrValue), value: maybeValue};
+          }),
+          paste: async text => {
+            if (revision !== revisions.computer) throw new Error('Window observation expired; observe again');
+            await c.clipboard_write({text: String(text)});
+            const pending = c.hotkey({pid, window_id, keys: [pasteModifier, 'v']});
+            const nextRevision = revisions.computer;
+            return view(await pending, nextRevision);
+          },
           press: (key, modifiers) => send('press_key', () => (modifiers ? {pid, window_id, key, modifiers} : {pid, window_id, key})),
           hotkey: keys => send('hotkey', () => ({pid, window_id, keys})),
         });
@@ -318,6 +487,8 @@ const bridgeBytecode = compiler.compile(`(() => {
         get text() { return unread(); },
         get click() { return unread(); },
         get type() { return unread(); },
+        get setValue() { return unread(); },
+        get paste() { return unread(); },
         get press() { return unread(); },
         get hotkey() { return unread(); },
         get screenshot() { return unread(); },
@@ -335,7 +506,8 @@ const bridgeBytecode = compiler.compile(`(() => {
       }
       outputSize += size; outputs.push(copy);
     }
-  });
+    });
+  };
   Object.defineProperty(globalThis, 'state', { value: Object.create(null) });
   // Scripts habitually log. Console lines join this execution's output within
   // a quarter of its byte budget, so a log never crowds out the return value;

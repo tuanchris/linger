@@ -63,7 +63,11 @@ type uiExecution struct {
 	blocked   map[string]bool
 	receipts  []uiDispatchReceipt
 	// driverFailed records that a driver call of this execution failed.
-	driverFailed        bool
+	driverFailed bool
+	// browserDispatched records whether this execution dispatched a browser call
+	// past token validation; pure pre-dispatch JS throws keep an already
+	// delivered viewportObservation valid for the next retry.
+	browserDispatched   bool
 	viewportObservation string
 	viewportImageID     string
 	viewportDelivered   bool
@@ -175,7 +179,7 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 		if err := u.engine.Reset(ctx); err != nil {
 			return nil, err
 		}
-		u.syncImageGeneration(u.engine.Generation())
+		u.syncImageGeneration(u.engine.Generation(), false)
 		u.guideInjected = false
 		return uiTextResult(map[string]any{"reset": true, "generation": u.engine.Generation(), "unknown_actions": u.unknown}), nil
 	}
@@ -209,10 +213,13 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 	defer stop()
 	u.receipts = nil
 	u.driverFailed = false
+	u.browserDispatched = false
 	u.lastResults = map[string]json.RawMessage{}
-	u.syncImageGeneration(u.engine.Generation())
+	u.syncImageGeneration(u.engine.Generation(), false)
 	result, err := u.engine.Exec(ctx, scheduling, input.Code)
-	defer func() { u.syncImageGeneration(u.engine.Generation()) }()
+	defer func() {
+		u.syncImageGeneration(u.engine.Generation(), !u.browserDispatched && u.viewportDelivered)
+	}()
 	summary := map[string]any{"generation": result.Generation, "value": result.Value, "receipts": u.receipts}
 	if !u.guideInjected {
 		summary["ui_guide"] = u.playbook()
@@ -249,7 +256,7 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 		// A failed driver call carries its own code, such as a missing
 		// permission; only a failure of the script itself gets this hint.
 		if !u.driverFailed {
-			summary["hint"] = "The script threw, so fix the script: a JavaScript error is neither an OS permission problem nor a site block. State was already reset after the throw, so do not call ui_reset. View helpers: ui.page() has text, observe(), capture(), clickAt(x,y,{visual}), click(role,name), type(role,name,text), select(role,name,values), fill(fields), screenshot(); ui.window(pid,window_id).observe() has text, observe(opts?), click(role,name,{visual?}), type(role,name,text), press(key), hotkey(keys), screenshot(). Receipts with status confirmed happened; do not repeat them. last_results holds each namespace's latest driver result, not the cause of the error."
+			summary["hint"] = "The script threw, so fix the script: a JavaScript error is neither an OS permission problem nor a site block. State was already reset after the throw, so do not call ui_reset. View helpers: ui.page() has text, observe(), capture(), clickAt(x,y,{visual}), click(refOrRole,name?), type(refOrRole,nameOrText,text?), select(refOrRole,nameOrValues,values?), hover(refOrRole,name?), press(key), scroll(deltaY?), drag(fromRef,toRef), fill(fields), screenshot() (and ui.clickAt(x,y,{visual}) acts directly on the last delivered capture); ui.window(pid,window_id).observe() has text, observe(opts?), click(idxOrRole,name?,{visual?}), type(idxOrRole,nameOrText,text?), setValue(idxOrRole,nameOrVal,val?), paste(text), press(key), hotkey(keys), screenshot(). Receipts with status confirmed happened; do not repeat them. last_results holds each namespace's latest driver result, not the cause of the error."
 		}
 		if !isTransient && (u.failPairStreak >= 2 || u.failErrStreak >= 3) {
 			summary["loop_warning"] = fmt.Sprintf("UI_LOOP_GUARD warning: repeated failure detected (%d identical script+error failures, %d identical error signatures). Do not retry the same code or call ui_reset; change your approach, call ui.help(), or report the blocker.", u.failPairStreak, u.failErrStreak)
@@ -263,12 +270,13 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 	content := []json.RawMessage{}
 	expandedBytes := 0
 	hasImage := false
+	deliveredViewport := false
 	lastWindow := u.delivered
 	expand := func(outputs []json.RawMessage) bool {
 		for _, output := range outputs {
 			var outputHasImage bool
 			candidate := lastWindow
-			parts, expandErr := u.expandContent(output, 0, &outputHasImage, &candidate)
+			parts, expandErr := u.expandContent(output, 0, &outputHasImage, &deliveredViewport, &candidate)
 			for _, part := range parts {
 				expandedBytes += len(part)
 			}
@@ -313,8 +321,13 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 	encodedReply, encodeErr := json.Marshal(reply)
 	if encodeErr == nil && err == nil {
 		u.delivered = lastWindow
+		if deliveredViewport {
+			u.viewportDelivered = true
+		}
 	} else {
-		u.viewportDelivered = false
+		if u.browserDispatched {
+			u.viewportDelivered = false
+		}
 		if hasImage {
 			// A partial error response cannot establish which frames were shown.
 			u.delivered = deliveredWindowFrame{}
@@ -380,7 +393,7 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 			u.driverFailed = true
 		}
 	}()
-	u.syncImageGeneration(call.Generation)
+	u.syncImageGeneration(call.Generation, false)
 	if err := schedulingError(ctx); err != nil {
 		return nil, err
 	}
@@ -418,13 +431,23 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 	// never reaches the browser and must not consume a different valid token.
 	if call.Namespace == "browser" {
 		token, bound := object["expectedObservation"]
-		if call.Method == "mouse_click_xy" || bound {
+		if call.Method == "mouse_click_xy" && !bound {
+			if u.viewportObservation == "" || !u.viewportDelivered {
+				u.receipts = append(u.receipts, uiDispatchReceipt{Server: endpoint.Name, Method: name, Status: "not_dispatched"})
+				return nil, errors.New("browser viewport observation expired; observe again")
+			}
+			object["expectedObservation"], _ = json.Marshal(u.viewportObservation)
+			if encodedArgs, marshalErr := json.Marshal(object); marshalErr == nil {
+				call.Arguments = encodedArgs
+			}
+		} else if call.Method == "mouse_click_xy" || bound {
 			var expected string
 			if u.viewportObservation == "" || json.Unmarshal(token, &expected) != nil || expected != u.viewportObservation || (call.Method == "mouse_click_xy" && !u.viewportDelivered) {
 				u.receipts = append(u.receipts, uiDispatchReceipt{Server: endpoint.Name, Method: name, Status: "not_dispatched"})
 				return nil, errors.New("browser viewport observation expired; observe again")
 			}
 		}
+		u.browserDispatched = true
 		u.viewportObservation, u.viewportImageID, u.viewportDelivered = "", "", false
 	}
 	fullName := "mcp__" + endpoint.Name + "__" + name
@@ -522,12 +545,15 @@ func (u *uiExecution) markUnknown(index int, write bool) {
 	}
 }
 
-func (u *uiExecution) syncImageGeneration(generation uint64) {
+func (u *uiExecution) syncImageGeneration(generation uint64, preserveViewport bool) {
 	if generation == u.generation {
 		return
 	}
 	u.generation = generation
-	u.viewportObservation, u.viewportImageID, u.viewportDelivered = "", "", false
+	u.viewportImageID = ""
+	if !preserveViewport {
+		u.viewportObservation, u.viewportDelivered = "", false
+	}
 	u.images = map[string]retainedImage{}
 	u.delivered = deliveredWindowFrame{}
 	u.imageBytes = 0
@@ -666,6 +692,9 @@ func (u *uiExecution) rpc(ctx context.Context, endpoint mcpproxy.ToolEndpoint, m
 }
 
 func (u *uiExecution) retainImages(raw json.RawMessage, call uiruntime.Call) (json.RawMessage, error) {
+	if call.Namespace == "browser" {
+		raw = compactScreenshots(raw)
+	}
 	var result map[string]json.RawMessage
 	if json.Unmarshal(raw, &result) != nil {
 		return nil, errors.New("invalid UI result")
@@ -764,7 +793,7 @@ func (u *uiExecution) returnedImages(value json.RawMessage) []json.RawMessage {
 	return images
 }
 
-func (u *uiExecution) expandContent(raw json.RawMessage, depth int, hasImage *bool, lastWindow *deliveredWindowFrame) ([]json.RawMessage, error) {
+func (u *uiExecution) expandContent(raw json.RawMessage, depth int, hasImage, deliveredViewport *bool, lastWindow *deliveredWindowFrame) ([]json.RawMessage, error) {
 	if depth > 1 {
 		return nil, errors.New("UI content envelopes cannot be nested")
 	}
@@ -789,7 +818,7 @@ func (u *uiExecution) expandContent(raw json.RawMessage, depth int, hasImage *bo
 		}
 		*hasImage = true
 		if object.ImageID == u.viewportImageID {
-			u.viewportDelivered = true
+			*deliveredViewport = true
 		}
 		if image.window.Pixels != "" {
 			*lastWindow = image.window
@@ -799,7 +828,7 @@ func (u *uiExecution) expandContent(raw json.RawMessage, depth int, hasImage *bo
 	if object.Content != nil {
 		var out []json.RawMessage
 		for _, c := range object.Content {
-			parts, err := u.expandContent(c, depth+1, hasImage, lastWindow)
+			parts, err := u.expandContent(c, depth+1, hasImage, deliveredViewport, lastWindow)
 			if err != nil {
 				return nil, err
 			}

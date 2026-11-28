@@ -93,6 +93,7 @@ func (op *operation) linuxComputerCall(ctx context.Context, name string, args js
 		return nil, err
 	}
 	if name == "screenshot" {
+		_ = op.linuxSettler.wait(lease.ToolContext(), sleepContext)
 		// The screenshot shows the Agent the window that is active now.
 		if window, err := lease.Action("active-window"); err == nil {
 			op.linuxWindow = window
@@ -107,6 +108,7 @@ func (op *operation) linuxComputerCall(ctx context.Context, name string, args js
 	}
 	shot := func() ([]byte, error) { return lease.Action("screenshot") }
 	if name == "get_window_state" {
+		_ = op.linuxSettler.wait(lease.ToolContext(), sleepContext)
 		state := readWindowState(lease)
 		var screen []byte
 		if state.needsScreenshot() {
@@ -146,7 +148,10 @@ func (op *operation) linuxComputerCall(ctx context.Context, name string, args js
 	var state *windowState
 	report := map[string]any{}
 	if err = op.perform(lease, action); err == nil {
-		output, state = observe(lease, shot, action.opens(), window, report)
+		if !action.opens() {
+			op.linuxSettler.deferSettle(inputPause)
+		}
+		output, state = observe(lease, &op.linuxSettler, shot, action.opens(), window, report)
 		if action.opens() && report["window_opened"] == false {
 			err = launchFailure(lease, action, report)
 		}
@@ -319,7 +324,10 @@ func (op *operation) runActions(ctx context.Context, args json.RawMessage) (json
 		}
 	} else if done > 0 && !errors.Is(err, errOutcomeUnknown) {
 		launched := err == nil && done == len(actions) && actions[done-1].opens()
-		output, state = observe(lease, shot, launched, mark, report)
+		if !launched {
+			op.linuxSettler.deferSettle(inputPause)
+		}
+		output, state = observe(lease, &op.linuxSettler, shot, launched, mark, report)
 		if launched && report["window_opened"] == false {
 			if launchErr := launchFailure(lease, actions[done-1], report); launchErr != nil {
 				done--
@@ -437,18 +445,49 @@ func (op *operation) checkWindow(lease *localLinuxLease, action desktopAction) e
 	return nil
 }
 
+// actionSettler tracks a deferred settle deadline from the last completed
+// Linux desktop action so observations wait only for the remaining delta.
+type actionSettler struct {
+	deadline time.Time
+}
+
+func (s *actionSettler) deferSettle(duration time.Duration) {
+	if duration <= 0 {
+		s.deadline = time.Time{}
+		return
+	}
+	target := time.Now().Add(duration)
+	if target.After(s.deadline) {
+		s.deadline = target
+	}
+}
+
+func (s *actionSettler) wait(ctx context.Context, sleep func(context.Context, time.Duration) error) error {
+	if s == nil || s.deadline.IsZero() {
+		return nil
+	}
+	remaining := time.Until(s.deadline)
+	s.deadline = time.Time{}
+	if remaining <= 0 {
+		return nil
+	}
+	return sleep(ctx, remaining)
+}
+
 // observe reads the window after input that was sent. An application
 // launch first waits for its window, given the active window before it. The
 // window is read as text, and the screen is captured only when text cannot
 // describe it. A failed capture is a note: the input happened, and a read
 // never makes the outcome unknown.
-func observe(lease *localLinuxLease, shot func() ([]byte, error), launched bool, window launchMark, report map[string]any) ([]byte, *windowState) {
+func observe(lease *localLinuxLease, settler *actionSettler, shot func() ([]byte, error), launched bool, window launchMark, report map[string]any) ([]byte, *windowState) {
 	var frame []byte
 	var err error
 	if launched {
 		var opened bool
 		opened, err = awaitWindow(lease, window)
 		report["window_opened"] = opened
+	} else if settler != nil {
+		err = settler.wait(lease.ToolContext(), sleepContext)
 	} else {
 		err = sleepContext(lease.ToolContext(), inputPause)
 	}
@@ -473,7 +512,7 @@ func observe(lease *localLinuxLease, shot func() ([]byte, error), launched bool,
 }
 
 var (
-	batchPause     = 150 * time.Millisecond
+	batchPause     = 100 * time.Millisecond
 	overviewSettle = 250 * time.Millisecond
 	// linuxSleep pauses between run_actions steps; a test seam.
 	linuxSleep = sleepContext
@@ -607,8 +646,8 @@ func parseDesktopAction(name string, args json.RawMessage) (desktopAction, error
 }
 
 var (
-	// inputPause lets an application process input before its window is read.
-	inputPause = 250 * time.Millisecond
+	// inputPause is the deferred settle deadline after a Linux desktop action.
+	inputPause = 100 * time.Millisecond
 	// launchWait bounds the wait for a launched application's window or an
 	// opened URL.
 	launchWait = 8 * time.Second

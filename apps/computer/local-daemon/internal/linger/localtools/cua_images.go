@@ -16,8 +16,8 @@ import (
 )
 
 // screenshotJPEGQuality keeps text in a browser window legible to the model
-// while a 1 MB PNG of it becomes about 120 KB.
-const screenshotJPEGQuality = 72
+// while a 1 MB PNG of it becomes about 140 KB.
+const screenshotJPEGQuality = 78
 
 var errJPEGNotSmaller = errors.New("the JPEG is not smaller than the PNG")
 

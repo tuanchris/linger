@@ -56,6 +56,9 @@ type cuaSession struct {
 	named map[int]float64
 	// input is, per macOS app, when the Agent last sent it input.
 	input map[int]time.Time
+	// winKnown tracks known top-level window_ids per pid on Windows so
+	// withWindowState can surface newly opened owned dialogs immediately.
+	winKnown map[int]map[float64]bool
 	// snapshots carries the Agent's tokens over the Computer's own reads.
 	snapshots *snapshotRows
 	frame     windowFrame
@@ -87,7 +90,7 @@ const checkPermissionsTool = "check_permissions"
 // cuaTools are the Cua 0.35.4 tools an Agent may call. Both platforms ship the
 // same catalog; Cua owns the platform-specific input routes.
 var cuaTools = map[string]bool{"list_windows": true, "get_window_state": true, "get_desktop_state": true, "get_screen_size": true, "get_cursor_position": true,
-	"click": true, "double_click": true, "right_click": true, "move_cursor": true, "drag": true, "scroll": true, "type_text": true, "press_key": true, "hotkey": true,
+	"click": true, "double_click": true, "right_click": true, "move_cursor": true, "drag": true, "scroll": true, "type_text": true, "set_value": true, "press_key": true, "hotkey": true,
 	"clipboard_read": true, "clipboard_write": true, "launch_app": true, "bring_to_front": true, "set_window_frame": true}
 
 func (m *Manager) openCua(ctx context.Context, op *operation) (*cuaSession, []tool, error) {
@@ -309,6 +312,7 @@ var macCompactTools = map[string]macCompactTool{
 	"hotkey":       {macKeyDescriptions["hotkey"] + macKeyRouting + macInputResult, map[string]any{"pid": macPID, "keys": map[string]any{"type": "array", "items": macString}, "window_id": macWindowID}, []string{"pid", "keys"}},
 	"press_key":    {macKeyDescriptions["press_key"] + macKeyRouting + macInputResult, map[string]any{"pid": macPID, "key": macString, "modifiers": map[string]any{"type": "array", "items": macString}, "window_id": macWindowID, "element_token": macToken}, []string{"pid", "key"}},
 	"type_text":    {macKeyDescriptions["type_text"] + macKeyRouting + macInputResult, map[string]any{"pid": macPID, "text": macString, "window_id": macWindowID, "element_token": macToken, "role": macRole, "name": macLabel, "nth": macNth}, []string{"pid", "text"}},
+	"set_value":    {"Set an element's value directly by element_token from the latest get_window_state read, or by role and name (works on AXSlider, AXTextField, AXCheckBox, etc.)." + macInputResult, map[string]any{"pid": macPID, "window_id": macWindowID, "element_token": macToken, "value": map[string]any{"description": "Value to set (string, number, or boolean)."}, "role": macRole, "name": macLabel, "nth": macNth}, []string{"pid", "value"}},
 	"scroll":       {"Scroll a window, or the element element_token, by amount lines in direction." + macInputResult, map[string]any{"pid": macPID, "window_id": macWindowID, "element_token": macToken, "role": macRole, "name": macLabel, "nth": macNth, "direction": map[string]any{"type": "string", "enum": []string{"up", "down", "left", "right"}}, "amount": map[string]any{"type": "integer"}}, []string{"pid", "direction"}},
 	"get_window_state": {macWindowStateDescription, map[string]any{
 		"pid": macPID, "window_id": macWindowID, "since": map[string]any{"type": "string", "description": "\"latest\" returns only what changed since your last read of this window."},
@@ -951,15 +955,33 @@ func (c *cuaSession) sendInput(ctx context.Context, name string, arguments map[s
 		return result, err
 	}
 	result, err := c.client.request(ctx, "tools/call", map[string]any{"name": name, "arguments": arguments})
-	if err == nil && runtime.GOOS == "darwin" && name == "double_click" && arguments["delivery_mode"] != "foreground" && !agentChrome && strings.Contains(string(result), "AXOpen returned -25205") {
-		// Finder list rows refuse AXOpen, so nothing was sent. Open the
-		// row as a person does: a double-click on the app in front.
+	if err == nil && runtime.GOOS == "darwin" && name == "double_click" && arguments["delivery_mode"] != "foreground" && !agentChrome && isDoubleClickFallbackError(result) {
+		// Finder list/outline rows can refuse AXOpen or report an unresolvable
+		// screen center in background mode, so nothing was sent. Open the row
+		// as a person does: a double-click on the app in front.
 		arguments["delivery_mode"] = "foreground"
 		if err = c.focusApp(ctx, name, arguments); err == nil {
 			result, err = c.client.request(ctx, "tools/call", map[string]any{"name": name, "arguments": arguments})
+			if err == nil && isDoubleClickFallbackError(result) {
+				result = withNote(result, "The element cannot be opened by double_click: click or select it, then send hotkey cmd+o or cmd+down to open the selected item in Finder.")
+			}
 		}
 	}
 	return result, err
+}
+
+func isDoubleClickFallbackError(result json.RawMessage) bool {
+	if !failed(result) {
+		return false
+	}
+	var reply cuaResult
+	if json.Unmarshal(result, &reply) == nil {
+		if reply.Structured.Code == "cannot_resolve_screen_center" || reply.Structured.Code == "element_frame_unavailable" {
+			return true
+		}
+	}
+	text := string(result)
+	return strings.Contains(text, "AXOpen returned -25205") || strings.Contains(text, "Cannot resolve screen center")
 }
 
 // An unconfirmed focus write must keep its outcome when the driver receipt is compacted.
@@ -1088,6 +1110,9 @@ func (c *cuaSession) finishInput(ctx context.Context, name string, arguments map
 			}
 		}
 	}
+	if err == nil && runtime.GOOS == "windows" && !failed(result) && (name == "list_windows" || name == "get_window_state") {
+		c.recordWindowsKnown(name, arguments, result)
+	}
 	if err == nil && name == "get_window_state" && arguments["include_accessibility_tree"] != false {
 		c.op.reads.observe(result)
 		c.readAgentChromeWindow(arguments["pid"], arguments["window_id"])
@@ -1132,7 +1157,7 @@ func (c *cuaSession) finishInput(ctx context.Context, name string, arguments map
 // Markdown wrapped in capture metadata, and a script's result as its full
 // call log. list_windows keeps it: its text only counts the windows.
 var textResultTools = map[string]bool{"get_window_state": true, "run_script": true, "click": true, "double_click": true, "right_click": true,
-	"drag": true, "scroll": true, "type_text": true, "press_key": true, "hotkey": true}
+	"drag": true, "scroll": true, "type_text": true, "set_value": true, "press_key": true, "hotkey": true}
 
 // withoutStructured drops a result's structuredContent.
 func withoutStructured(result json.RawMessage) json.RawMessage {
@@ -1306,10 +1331,10 @@ func (c *cuaSession) runActions(ctx context.Context, args json.RawMessage) (json
 		}
 		if json.Unmarshal(result, &reply) == nil && reply.IsError {
 			hint := ""
-			if strings.Contains(string(result), "AXOpen returned -25205") {
-				// Finder list rows refuse AXOpen, and the double-click in front
-				// failed too; Codex opens them with keys.
-				hint = " The element cannot be opened by double_click: click it, then send hotkey cmd+down, which opens the selected item in Finder."
+			if isDoubleClickFallbackError(result) {
+				// Finder rows can refuse AXOpen or report no screen center, and
+				// the foreground double-click failed too; open them with keys.
+				hint = " The element cannot be opened by double_click: click it, then send hotkey cmd+o or cmd+down, which opens the selected item in Finder."
 			}
 			note, _ := json.Marshal(map[string]string{"type": "text", "text": fmt.Sprintf("%s%s failed; the driver report below says which of them ran, and a failed step may have taken effect: read the window before resending it.%s%s", done, steps, rest, hint)})
 			refused, _ := json.Marshal(map[string]any{"isError": true, "content": append(append(reports, note), reply.Content...)})
@@ -1377,7 +1402,7 @@ func (c *cuaSession) runActions(ctx context.Context, args json.RawMessage) (json
 
 // inputTools change a window. Their results report delivery, and often an
 // unverifiable effect, but not what the window shows afterwards.
-var inputTools = map[string]bool{"click": true, "double_click": true, "right_click": true, "drag": true, "scroll": true, "type_text": true, "press_key": true, "hotkey": true}
+var inputTools = map[string]bool{"click": true, "double_click": true, "right_click": true, "drag": true, "scroll": true, "type_text": true, "set_value": true, "press_key": true, "hotkey": true}
 
 // windowTools move or raise a window without sending it input.
 var windowTools = map[string]bool{"bring_to_front": true, "set_window_frame": true}
@@ -1444,10 +1469,18 @@ func (c *cuaSession) withWindowState(ctx context.Context, arguments map[string]a
 			added = c.frame.visualRead(runtime.GOOS, read, merged)
 		}
 	} else {
-		// Return a complete tree after every input on both macOS and Windows. A
-		// delta omits unchanged buttons that the next ui.window().click()/type()
-		// decision still needs to address by name.
-		added = read(map[string]any{"include_screenshot": false, "max_elements": float64(500), "timeout_ms": float64(windowReadTimeoutMs)})
+		if c.snapshots.hasBaseline(pid, window) {
+			// Request a compact delta when a baseline exists for this window;
+			// ui.window() merges delta rows into its cached tree. Fall back to
+			// a full tree if the delta fails or reindexes.
+			added = read(map[string]any{"include_screenshot": false, "since": "latest", "max_elements": float64(500), "timeout_ms": float64(windowReadTimeoutMs)})
+			if added != nil && contentHasReindexed(added) {
+				added = nil
+			}
+		}
+		if added == nil {
+			added = read(map[string]any{"include_screenshot": false, "max_elements": float64(500), "timeout_ms": float64(windowReadTimeoutMs)})
+		}
 		if added == nil && sleepContext(ctx, windowRetryDelay) == nil {
 			// A window that has just opened can be unreadable for a moment.
 			added = read(map[string]any{"include_screenshot": false, "max_elements": float64(500), "timeout_ms": float64(windowRetryTimeoutMs)})
@@ -1468,12 +1501,143 @@ func (c *cuaSession) withWindowState(ctx context.Context, arguments map[string]a
 		note, _ := json.Marshal(map[string]string{"type": "text", "text": "COMPUTER_VIEW_UNAVAILABLE: the window could not be read after this input, so its effect is not shown; read it with get_window_state before relying on the effect."})
 		added = []json.RawMessage{note}
 	}
+	if ownedNotes := c.detectNewOwnedWindows(ctx, runtime.GOOS, pid, window, arguments["session"]); len(ownedNotes) > 0 {
+		added = append(added, ownedNotes...)
+	}
 	merged["content"], _ = json.Marshal(append(reply.Content, added...))
 	combined, _ := json.Marshal(merged)
 	if visual != "" {
 		return combined
 	}
 	return compactScreenshots(combined)
+}
+
+func contentHasReindexed(parts []json.RawMessage) bool {
+	for _, part := range parts {
+		var text struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}
+		if json.Unmarshal(part, &text) == nil && text.Type == "text" && strings.Contains(text.Text, "reindexed:") {
+			return true
+		}
+	}
+	return false
+}
+
+// recordWindowsKnown remembers visible top-level window IDs per pid on Windows
+// so post-input reads can surface newly spawned owned dialogs.
+func (c *cuaSession) recordWindowsKnown(name string, arguments map[string]any, result json.RawMessage) {
+	if name == "list_windows" {
+		var listed struct {
+			Structured struct {
+				Windows []listedWindow `json:"windows"`
+			} `json:"structuredContent"`
+		}
+		if json.Unmarshal(result, &listed) != nil {
+			return
+		}
+		filterPID, hasFilter := asFloat64(arguments["pid"])
+		grouped := map[int]map[float64]bool{}
+		if hasFilter && filterPID > 0 {
+			grouped[int(filterPID)] = map[float64]bool{}
+		}
+		for _, item := range listed.Structured.Windows {
+			p := item.PID
+			if p <= 0 && hasFilter {
+				p = filterPID
+			}
+			if p <= 0 || item.WindowID <= 0 {
+				continue
+			}
+			if grouped[int(p)] == nil {
+				grouped[int(p)] = map[float64]bool{}
+			}
+			grouped[int(p)][item.WindowID] = true
+		}
+		c.mu.Lock()
+		if c.winKnown == nil {
+			c.winKnown = map[int]map[float64]bool{}
+		}
+		for pid, known := range grouped {
+			c.winKnown[pid] = known
+		}
+		c.mu.Unlock()
+		return
+	}
+	if name == "get_window_state" {
+		p, okP := asFloat64(arguments["pid"])
+		w, okW := asFloat64(arguments["window_id"])
+		if !okP || !okW || p <= 0 || w <= 0 {
+			return
+		}
+		c.mu.Lock()
+		if c.winKnown == nil {
+			c.winKnown = map[int]map[float64]bool{}
+		}
+		if c.winKnown[int(p)] == nil {
+			c.winKnown[int(p)] = map[float64]bool{}
+		}
+		c.winKnown[int(p)][w] = true
+		c.mu.Unlock()
+	}
+}
+
+// detectNewOwnedWindows checks whether a Windows input spawned a new top-level
+// window belonging to the same pid (such as a Save dialog or Extract wizard).
+func (c *cuaSession) detectNewOwnedWindows(ctx context.Context, platform string, pid, currentWindow, session any) []json.RawMessage {
+	if platform != "windows" {
+		return nil
+	}
+	p, okP := asFloat64(pid)
+	w, okW := asFloat64(currentWindow)
+	if !okP || !okW || p <= 0 {
+		return nil
+	}
+	data, err := c.client.request(ctx, "tools/call", map[string]any{"name": "list_windows", "arguments": map[string]any{"pid": p, "session": session}})
+	if err != nil {
+		return nil
+	}
+	var listed struct {
+		Structured struct {
+			Windows []listedWindow `json:"windows"`
+		} `json:"structuredContent"`
+	}
+	if json.Unmarshal(data, &listed) != nil {
+		return nil
+	}
+	c.mu.Lock()
+	if c.winKnown == nil {
+		c.winKnown = map[int]map[float64]bool{}
+	}
+	prev := c.winKnown[int(p)]
+	current := map[float64]bool{}
+	if w > 0 {
+		current[w] = true
+	}
+	var notes []json.RawMessage
+	for _, item := range listed.Structured.Windows {
+		if item.WindowID <= 0 {
+			continue
+		}
+		if item.PID > 0 && int(item.PID) != int(p) {
+			continue
+		}
+		current[item.WindowID] = true
+		if item.WindowID == w || !item.IsOnScreen {
+			continue
+		}
+		if prev != nil && !prev[item.WindowID] {
+			note, _ := json.Marshal(map[string]string{
+				"type": "text",
+				"text": fmt.Sprintf("NEW_OWNED_WINDOW window_id=%v title=%q", item.WindowID, item.Title),
+			})
+			notes = append(notes, note)
+		}
+	}
+	c.winKnown[int(p)] = current
+	c.mu.Unlock()
+	return notes
 }
 
 // foregroundInputTools send real HID events in foreground mode.
@@ -1513,7 +1677,7 @@ func located(name string, arguments map[string]any) bool {
 }
 
 // locatorTools take a role and label target on macOS.
-var locatorTools = map[string]bool{"click": true, "double_click": true, "right_click": true, "scroll": true, "type_text": true}
+var locatorTools = map[string]bool{"click": true, "double_click": true, "right_click": true, "scroll": true, "type_text": true, "set_value": true}
 
 // locate replaces an input's role and label target with the token of the one
 // element that has exactly that role and label, or value, in a fresh read of
@@ -1592,6 +1756,7 @@ func sameSpaces(text string) string {
 // listedWindow is one window from Cua list_windows.
 type listedWindow struct {
 	WindowID   float64 `json:"window_id"`
+	PID        float64 `json:"pid"`
 	Title      string  `json:"title"`
 	AppName    string  `json:"app_name"`
 	Layer      int     `json:"layer"`
@@ -1761,16 +1926,27 @@ func (c *cuaSession) focusApp(ctx context.Context, name string, arguments map[st
 				}
 			}
 			if window != nil && !panel && (top == nil || top.WindowID != window) {
-				above := "no window of this app is shown"
-				if top != nil {
-					above = fmt.Sprintf("window %v %q of this app is in front of it and would receive the input", top.WindowID, top.Title)
+				// When the target app is already frontmost (not user takeover)
+				// and another titled window of the same app is in front (not an
+				// untitled sheet or blocking modal dialog), auto-raise the
+				// requested window once instead of failing.
+				canAutoRaise := fronted == nil &&
+					top != nil && top.Title != "" &&
+					len(modalPanels(ctx, int(number))) == 0 &&
+					c.shows(ctx, pid, window.(float64))
+				if !canAutoRaise {
+					above := "no window of this app is shown"
+					if top != nil {
+						above = fmt.Sprintf("window %v %q of this app is in front of it and would receive the input", top.WindowID, top.Title)
+					}
+					return fmt.Errorf("COMPUTER_INPUT_NOT_SENT: window %v is not the app's front window; %s: %w. To type into the app's focused field, pass only pid. To use window %v, call bring_to_front with it first", window, above, errNotSent, window)
 				}
-				return fmt.Errorf("COMPUTER_INPUT_NOT_SENT: window %v is not the app's front window; %s: %w. To type into the app's focused field, pass only pid. To use window %v, call bring_to_front with it first", window, above, errNotSent, window)
+			} else {
+				c.mu.Lock()
+				c.leased = front
+				c.mu.Unlock()
+				return nil
 			}
-			c.mu.Lock()
-			c.leased = front
-			c.mu.Unlock()
-			return nil
 		}
 		if attempt == 3 {
 			return fmt.Errorf("COMPUTER_INPUT_NOT_SENT: the app with pid %v did not come to the front; the front app has pid %d: %w", pid, front, errNotSent)
@@ -2077,10 +2253,21 @@ func (c *cuaSession) requirePermissions(ctx context.Context) error {
 	return errors.New("COMPUTER_PERMISSION_REQUIRED: " + owner + " lacks Accessibility or Screen Recording. Run `teamhub computer permissions request --for computer-use --permissions accessibility,screen_recording` to post a permission card for the user, then end your turn; the card wakes you once they grant them. Never operate System Settings or privacy prompts yourself")
 }
 
-// desktopScoped tools read or move across the whole screen. They run in the
+// desktopScoped tools read or act across the whole screen. They run in the
 // desktop session; everything else stays window-scoped.
 func desktopScoped(name string, arguments map[string]any) bool {
-	return name == "get_desktop_state" || name == "get_screen_size" || name == "get_cursor_position" || (name == "move_cursor" && arguments["scope"] == "desktop")
+	if name == "get_desktop_state" || name == "get_screen_size" || name == "get_cursor_position" {
+		return true
+	}
+	if arguments["scope"] != "desktop" {
+		return false
+	}
+	switch name {
+	case "move_cursor", "drag", "click", "double_click", "right_click", "scroll":
+		return true
+	default:
+		return false
+	}
 }
 
 func (c *cuaSession) drain() error {
@@ -2306,7 +2493,17 @@ func (c *cuaSession) launchApp(ctx context.Context, arguments map[string]any) (j
 	}
 }
 
-// appWindows lists an app's ordinary windows, front first.
+// includeAppWindow keeps ordinary windows (Layer == 0) plus on-screen floating
+// utility and modal panels (NSFloatingWindowLevel = 3, NSModalPanelWindowLevel = 8)
+// larger than 40x40, while excluding menu bars and status items (Layer >= 24).
+func includeAppWindow(item listedWindow) bool {
+	if item.Layer == 0 {
+		return true
+	}
+	return (item.Layer == 3 || item.Layer == 8) && item.IsOnScreen && item.Bounds.Width > 40 && item.Bounds.Height > 40
+}
+
+// appWindows lists an app's ordinary windows and floating panels, front first.
 func (c *cuaSession) appWindows(ctx context.Context, pid any) ([]listedWindow, error) {
 	result, err := c.client.request(ctx, "tools/call", map[string]any{"name": "list_windows", "arguments": map[string]any{"pid": pid, "session": c.label}})
 	if err != nil {
@@ -2318,7 +2515,7 @@ func (c *cuaSession) appWindows(ctx context.Context, pid any) ([]listedWindow, e
 		} `json:"structuredContent"`
 	}
 	_ = json.Unmarshal(result, &listed)
-	windows := slices.DeleteFunc(listed.Structured.Windows, func(item listedWindow) bool { return item.Layer != 0 })
+	windows := slices.DeleteFunc(listed.Structured.Windows, func(item listedWindow) bool { return !includeAppWindow(item) })
 	// A minimized window or one on another Space does not hold the keys.
 	slices.SortStableFunc(windows, func(a, b listedWindow) int {
 		if a.IsOnScreen != b.IsOnScreen {

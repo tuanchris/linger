@@ -234,8 +234,9 @@ type operation struct {
 	// linuxWindow is the X11 id of the window active in the Agent's last
 	// observation. Input waits for the Agent to see a window the user
 	// brought forward since.
-	linuxWindow []byte
-	elements    elementIndex
+	linuxWindow  []byte
+	linuxSettler actionSettler
+	elements     elementIndex
 	// pages and reads remember what the Agent last saw in the browser and
 	// in each desktop window, for the permission review.
 	pages browserPages
@@ -914,7 +915,7 @@ func cleanupContext() (context.Context, context.CancelFunc) {
 
 // browserTools comes from the pinned official catalog. Do not grant new tools
 // merely because a package adds one in a later release.
-var browserTools = map[string]bool{"browser_close": true, "browser_resize": true, "browser_console_messages": true, "browser_handle_dialog": true, "browser_file_upload": true, "browser_fill_form": true, "browser_press_key": true, "browser_type": true, "browser_navigate": true, "browser_navigate_back": true, "browser_network_requests": true, "browser_take_screenshot": true, "browser_snapshot": true, "browser_click": true, "browser_mouse_click_xy": true, "browser_drag": true, "browser_hover": true, "browser_select_option": true, "browser_tabs": true, "browser_wait_for": true}
+var browserTools = map[string]bool{"browser_close": true, "browser_resize": true, "browser_console_messages": true, "browser_handle_dialog": true, "browser_file_upload": true, "browser_fill_form": true, "browser_press_key": true, "browser_type": true, "browser_navigate": true, "browser_navigate_back": true, "browser_network_requests": true, "browser_take_screenshot": true, "browser_snapshot": true, "browser_click": true, "browser_mouse_click_xy": true, "browser_mouse_wheel": true, "browser_drag": true, "browser_hover": true, "browser_select_option": true, "browser_tabs": true, "browser_wait_for": true}
 
 // ended reports whether the Operation has begun to close.
 func (op *operation) ended() bool {

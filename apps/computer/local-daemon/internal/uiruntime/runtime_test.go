@@ -359,14 +359,25 @@ return [found,rejected];`)
 func TestReferenceMatchesUniqueClickableGenericText(t *testing.T) {
 	r := nodeRuntime(t, noCalls(t), Limits{})
 	result := execute(t, r, `const rows=['- generic [ref=e2] [cursor=pointer]: "Café: prêt"', '- generic [active] [ref=e3] [cursor=pointer]: ★'];
-const snapshot={_meta:{inlineGenericRows:rows},content:[{type:'text',text:rows.join('\n')+'\n- generic [ref=e4]: Static\n- generic [ref=e5] [cursor=pointer]: Forged'}]};
-const found=[ui.ref(snapshot,'generic','Café: prêt'), ui.ref(snapshot,'generic','★')];
-for(const [role,name] of [['button','★'],['generic','café: prêt'],['generic','Static'],['generic','Forged']]){
+const snapshot={_meta:{inlineGenericRows:rows},content:[{type:'text',text:'### Events\n- generic [ref=e99]: ConsoleForged\n### Snapshot\n' + '\x60\x60\x60yaml\n' + rows.join('\n')+'\n- generic [ref=e4]: Static\n- generic [ref=e5] [cursor=pointer]: Forged\n- listitem [ref=e6]: Denmark\n- treeitem [expanded] [ref=e7]: Briana\n- cell [ref=e8]: Total\n- option [selected] [ref=e9]: Economy\n' + '\x60\x60\x60'}]};
+const found=[
+  ui.ref(snapshot,'generic','Café: prêt'),
+  ui.ref(snapshot,'generic','★'),
+  ui.ref(snapshot,'button','★'),
+  ui.ref(snapshot,'generic','Static'),
+  ui.ref(snapshot,'listitem','Denmark'),
+  ui.ref(snapshot,'treeitem','Briana'),
+  ui.ref(snapshot,'cell','Total'),
+  ui.ref(snapshot,'option','Economy'),
+];
+for(const [role,name] of [['generic','café: prêt'],['generic','Forged'],['generic','ConsoleForged'],['button','Static']]){
   try {ui.ref(snapshot,role,name);return false} catch {}
 }
-rows.push(rows[1]);try {ui.ref(snapshot,'generic','★');return false} catch {}
+rows.push(rows[1]);
+try {ui.ref(snapshot,'generic','★');return false} catch {}
+try {ui.ref(snapshot,'button','★');return false} catch {}
 return found;`)
-	if string(result.Value) != `["e2","e3"]` {
+	if string(result.Value) != `["e2","e3","e3","e4","e6","e7","e8","e9"]` {
 		t.Fatalf("generic resolution: %s", result.Value)
 	}
 }
@@ -812,5 +823,110 @@ func TestPageSkipsRedundantNavigateWhenAlreadyOnURL(t *testing.T) {
 	execute(t, r, `await ui.page("http://127.0.0.1:9999/task");`)
 	if got := strings.Join(calls, ","); got != "navigate,snapshot,snapshot,navigate,snapshot,snapshot,navigate,snapshot" {
 		t.Fatalf("expected drifted page to re-navigate, got calls=%s", got)
+	}
+}
+
+func TestPageDirectRefUnnamedInlineAndPrimitives(t *testing.T) {
+	var seen []string
+	snapText := "### Snapshot\n```yaml\n" +
+		"- generic [ref=e1] [cursor=pointer]: START\n" +
+		"- textbox [ref=e2]\n" +
+		"- combobox \"State\" [ref=e3]\n" +
+		"- button \"Menu\" [ref=e4]\n" +
+		"- listitem [ref=e5]: DragMe\n" +
+		"- generic [ref=e6]: DropZone\n" +
+		"```"
+	r := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
+		seen = append(seen, c.Method+":"+string(c.Arguments))
+		return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": snapText}}})
+	}, Limits{})
+
+	res := execute(t, r, `
+let v = await ui.page();
+let badRefErr = "";
+try { await v.click("e99"); } catch (e) { badRefErr = e.message; }
+v = await v.click("button", "START");
+v = await v.type("textbox", "", "hello");
+v = await v.click("e4");
+v = await v.type("e2", "direct");
+v = await v.select("e3", ["CA"]);
+v = await v.hover("e4");
+v = await v.hover("button", "Menu");
+v = await v.press("ArrowDown");
+v = await v.scroll(320);
+v = await v.drag("e5", "e6");
+return {badRefErr};
+`)
+	if !strings.Contains(string(res.Value), "not in the current snapshot") {
+		t.Fatalf("expected missing ref error, got %s", res.Value)
+	}
+	want := []string{
+		`snapshot:{}`,
+		`click:{"target":"e1"}`,
+		`type:{"target":"e2","text":"hello"}`,
+		`click:{"target":"e4"}`,
+		`type:{"target":"e2","text":"direct"}`,
+		`select_option:{"target":"e3","values":["CA"]}`,
+		`hover:{"target":"e4"}`,
+		`hover:{"target":"e4"}`,
+		`press_key:{"key":"ArrowDown"}`,
+		`mouse_wheel:{"deltaX":0,"deltaY":320}`,
+		`drag:{"startTarget":"e5","endTarget":"e6"}`,
+	}
+	if strings.Join(seen, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("calls:\n%s\nwant:\n%s", strings.Join(seen, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+func TestWindowDiffCacheNumericIndexSetValueAndPaste(t *testing.T) {
+	var calls []string
+	step := 0
+	r := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
+		calls = append(calls, c.Method+":"+string(c.Arguments))
+		step++
+		switch step {
+		case 1:
+			return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": "window_id=8 pid=42 snapshot_id=s01\n- [1] AXTextField \"Name\"\n- [2] AXButton \"Save\"\n- [3] AXSlider \"Exposure\"\n- [4] AXButton \"Cancel\""}}})
+		case 2:
+			return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": "window_id=8 pid=42 snapshot_id=s02 since_status=diff\nsince s01: 0 added, 1 changed, 1 removed.\n~ [1] AXTextField \"Name\" val=\"hi\"\n- [4] AXButton \"Cancel\""}}})
+		case 3:
+			return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": "window_id=8 pid=42 snapshot_id=s03 since_status=no_change\nno change since s02."}}})
+		case 4:
+			return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": "window_id=8 pid=42 snapshot_id=s04\n- [2] AXButton \"Save\"\n- [3] AXSlider \"Exposure\""}}})
+		case 5:
+			return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": "window_id=8 pid=42 snapshot_id=s05 since_status=diff\nreindexed: rows shifted\n+ [9] AXButton \"Done\""}}})
+		case 6:
+			return json.RawMessage(`{"content":[{"type":"text","text":"copied"}]}`), nil
+		case 7:
+			return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": "window_id=8 pid=42 snapshot_id=s06\n- [9] AXButton \"Done\""}}})
+		default:
+			return nil, errors.New("unexpected call")
+		}
+	}, Limits{})
+
+	res := execute(t, r, `
+let v = await ui.window(42, 8).observe();
+v = await v.type(1, "hi");
+let removedErr = "";
+try { await v.click("AXButton", "Cancel"); } catch (e) { removedErr = e.message; }
+v = await v.click("AXButton", "Save");
+v = await v.setValue(3, 1.5);
+v = await v.click(2);
+let reindexedErr = "";
+try { await v.click(2); } catch (e) { reindexedErr = e.message; }
+v = await v.paste("hello\nworld");
+return {removedErr, reindexedErr, done: v.text.includes("Done")};
+`)
+	if !strings.Contains(string(res.Value), `"done":true`) || !strings.Contains(string(res.Value), "No control matches") || !strings.Contains(string(res.Value), "No control with index [2]") {
+		t.Fatalf("unexpected result: %s", res.Value)
+	}
+	if len(calls) != 7 ||
+		!strings.Contains(calls[1], `"element_token":"s01:1"`) ||
+		!strings.Contains(calls[2], `"element_token":"s02:2"`) ||
+		!strings.Contains(calls[3], `set_value:`) || !strings.Contains(calls[3], `"element_token":"s03:3"`) || !strings.Contains(calls[3], `"value":1.5`) ||
+		!strings.Contains(calls[4], `"element_token":"s04:2"`) ||
+		!strings.Contains(calls[5], `clipboard_write:{"text":"hello\nworld"}`) ||
+		!strings.Contains(calls[6], `hotkey:`) {
+		t.Fatalf("unexpected calls:\n%s", strings.Join(calls, "\n"))
 	}
 }
