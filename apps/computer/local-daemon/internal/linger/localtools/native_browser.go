@@ -42,6 +42,18 @@ func managedBrowserChoices(goos string) string {
 	return "Google Chrome or Microsoft Edge"
 }
 
+func withoutEnvKey(env []string, key string) []string {
+	prefix := key + "="
+	filtered := make([]string, 0, len(env))
+	for _, entry := range env {
+		if strings.HasPrefix(entry, prefix) {
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	return filtered
+}
+
 type nativeBrowser struct {
 	endpoint          string
 	webSocketEndpoint string
@@ -124,6 +136,11 @@ func (m *Manager) nativeBrowserFor(ctx context.Context, agentID string) (*native
 	)
 	cmd := exec.Command(executable, args...)
 	cmd.Env = m.env
+	if runtime.GOOS == "linux" {
+		// Unset DBUS_SESSION_BUS_ADDRESS for Agent Chrome on Linux so minimal
+		// X11/Xvfb sessions without xdg-desktop-portal do not stall 25s on launch.
+		cmd.Env = withoutEnvKey(m.env, "DBUS_SESSION_BUS_ADDRESS")
+	}
 	// Stdio stays on /dev/null. A pipe would stay open in Chrome's detached
 	// crashpad handler and turn every clean stop into a WaitDelay error.
 	browser := &nativeBrowser{stop: stop, done: make(chan struct{})}
