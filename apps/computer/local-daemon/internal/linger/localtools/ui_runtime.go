@@ -226,18 +226,23 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 		summary["current_generation"] = current
 	}
 	if err != nil {
-		errSig := normalizeUIErrorSignature(err.Error())
-		if codeHash == u.lastFailCodeHash && errSig == u.lastFailErrSig {
-			u.failPairStreak++
-		} else {
-			u.lastFailCodeHash = codeHash
-			u.failPairStreak = 1
-		}
-		if errSig == u.lastFailErrSig {
-			u.failErrStreak++
-		} else {
-			u.lastFailErrSig = errSig
-			u.failErrStreak = 1
+		// Only count deterministic script failures toward loop guard; transient
+		// driver errors, timeouts, busy locks, or cancellations must remain retryable.
+		isTransient := u.driverFailed || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
+		if !isTransient {
+			errSig := normalizeUIErrorSignature(err.Error())
+			if codeHash == u.lastFailCodeHash && errSig == u.lastFailErrSig {
+				u.failPairStreak++
+			} else {
+				u.lastFailCodeHash = codeHash
+				u.failPairStreak = 1
+			}
+			if errSig == u.lastFailErrSig {
+				u.failErrStreak++
+			} else {
+				u.lastFailErrSig = errSig
+				u.failErrStreak = 1
+			}
 		}
 		summary["error"] = err.Error()
 		summary["last_results"] = u.lastResults
@@ -246,7 +251,7 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 		if !u.driverFailed {
 			summary["hint"] = "The script threw, so fix the script: a JavaScript error is neither an OS permission problem nor a site block. State was already reset after the throw, so do not call ui_reset. View helpers: ui.page() has text, observe(), capture(), clickAt(x,y,{visual}), click(role,name), type(role,name,text), select(role,name,values), fill(fields), screenshot(); ui.window(pid,window_id).observe() has text, observe(opts?), click(role,name,{visual?}), type(role,name,text), press(key), hotkey(keys), screenshot(). Receipts with status confirmed happened; do not repeat them. last_results holds each namespace's latest driver result, not the cause of the error."
 		}
-		if u.failPairStreak >= 2 || u.failErrStreak >= 3 {
+		if !isTransient && (u.failPairStreak >= 2 || u.failErrStreak >= 3) {
 			summary["loop_warning"] = fmt.Sprintf("UI_LOOP_GUARD warning: repeated failure detected (%d identical script+error failures, %d identical error signatures). Do not retry the same code or call ui_reset; change your approach, call ui.help(), or report the blocker.", u.failPairStreak, u.failErrStreak)
 		}
 	} else {

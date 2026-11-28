@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -134,20 +135,22 @@ func (c *cuaSession) targetWindow(arguments map[string]any) (pid, window int64) 
 	return int64(p), int64(w)
 }
 
-// windowsBlockedFileExtensions cannot be launched via open_url because
-// ShellExecute executes them as programs or scripts instead of opening a
-// document or web page.
-var windowsBlockedFileExtensions = map[string]bool{
-	".exe": true, ".com": true, ".bat": true, ".cmd": true, ".msi": true,
-	".msp": true, ".ps1": true, ".psm1": true, ".vbs": true, ".vbe": true,
-	".js": true, ".jse": true, ".wsf": true, ".wsh": true, ".scr": true,
-	".pif": true, ".lnk": true, ".hta": true, ".reg": true, ".cpl": true,
-	".msc": true, ".dll": true, ".jar": true,
+// windowsAllowedFileExtensions is the strict allowlist of passive document and
+// media extensions that Windows open_url may hand to ShellExecute. Anything
+// outside this set (including .exe, .ps1, .url, .lnk, .chm, .py, .appref-ms,
+// .msix, etc.) is refused so ShellExecute cannot launch programs or scripts.
+var windowsAllowedFileExtensions = map[string]bool{
+	".html": true, ".htm": true, ".xhtml": true, ".pdf": true,
+	".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".webp": true,
+	".svg": true, ".bmp": true, ".ico": true,
+	".txt": true, ".md": true, ".csv": true, ".json": true, ".xml": true,
+	".mp4": true, ".webm": true, ".mp3": true, ".wav": true, ".ogg": true,
 }
 
 // validateWindowsOpenURL validates rawURL for Windows open_url and returns the
 // normalized target to pass to ShellExecute. Only http(s) URLs with a host, or
-// non-executable regular files inside workingDir or homeDir, are accepted.
+// allowlisted passive document/media files inside workingDir or homeDir, are
+// accepted.
 func validateWindowsOpenURL(rawURL, workingDir, homeDir string) (string, error) {
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" || strings.ContainsAny(trimmed, "\x00\r\n") {
@@ -176,8 +179,8 @@ func validateWindowsOpenURL(rawURL, workingDir, homeDir string) (string, error) 
 			return "", err
 		}
 		ext := strings.ToLower(filepath.Ext(resolved))
-		if windowsBlockedFileExtensions[ext] {
-			return "", fmt.Errorf("open_url does not launch executable or script files (%s)", ext)
+		if !windowsAllowedFileExtensions[ext] {
+			return "", fmt.Errorf("open_url only opens passive document/media files; %q is not allowed", ext)
 		}
 		return resolved, nil
 	default:
@@ -196,20 +199,25 @@ func fileURLToLocalPath(parsed *url.URL) (string, error) {
 		return "", errors.New("file:// URL contains a NUL byte")
 	}
 	// Strip leading slash before Windows drive letter (e.g. /C:/foo -> C:/foo).
+	hasDrivePrefix := false
 	if len(path) >= 3 && path[0] == '/' && ((path[1] >= 'A' && path[1] <= 'Z') || (path[1] >= 'a' && path[1] <= 'z')) && path[2] == ':' {
 		path = path[1:]
+		hasDrivePrefix = true
 	}
 	local := filepath.FromSlash(path)
 	if strings.HasPrefix(local, `\\`) {
 		return "", errors.New("UNC paths are not allowed")
 	}
-	// Reject Windows alternate data streams (colons anywhere after the drive prefix).
-	check := local
-	if len(check) >= 2 && ((check[0] >= 'A' && check[0] <= 'Z') || (check[0] >= 'a' && check[0] <= 'z')) && check[1] == ':' {
-		check = check[2:]
-	}
-	if strings.ContainsRune(check, ':') {
-		return "", errors.New("alternate data streams are not allowed")
+	// Reject Windows NTFS alternate data streams (colons after the drive prefix)
+	// without breaking legitimate colon-containing paths on macOS/Linux.
+	if runtime.GOOS == "windows" || hasDrivePrefix {
+		check := local
+		if len(check) >= 2 && ((check[0] >= 'A' && check[0] <= 'Z') || (check[0] >= 'a' && check[0] <= 'z')) && check[1] == ':' {
+			check = check[2:]
+		}
+		if strings.ContainsRune(check, ':') {
+			return "", errors.New("alternate data streams are not allowed")
+		}
 	}
 	return local, nil
 }

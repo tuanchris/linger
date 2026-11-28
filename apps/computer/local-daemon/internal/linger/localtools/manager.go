@@ -820,7 +820,11 @@ func (op *operation) close() error {
 			op.closeErr = errors.Join(op.closeErr, op.closeNativeProxy())
 		}
 		if op.cua != nil {
-			op.closeErr = errors.Join(op.closeErr, op.cua.closeAndPool())
+			if cuaErr := op.cua.closeAndPool(); cuaErr != nil {
+				op.closeErr = errors.Join(op.closeErr, cuaErr)
+			} else if op.cua.isPooled() {
+				op.cua = nil
+			}
 		}
 		op.closeErr = errors.Join(op.closeErr, op.closeLinux())
 		if op.closeErr == nil {

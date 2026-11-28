@@ -23,7 +23,11 @@ type linuxAgentBrowser struct {
 var linuxAgentBrowserLaunch = func(executable string, args []string, env []string) error {
 	cmd := exec.Command(executable, args...)
 	cmd.Env = env
-	return cmd.Start()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
 }
 
 func linuxFirefoxCandidates(env []string) []string {

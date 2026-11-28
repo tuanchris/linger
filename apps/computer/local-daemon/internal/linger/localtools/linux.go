@@ -88,16 +88,6 @@ func (op *operation) linuxComputerCall(ctx context.Context, name string, args js
 			return nil, err
 		}
 	}
-	if name != "screenshot" && name != "get_window_state" {
-		op.mu.Lock()
-		paced := op.linuxAgentBrowser
-		op.mu.Unlock()
-		if paced {
-			if _, err := op.paceAgentChrome(ctx, 1); err != nil {
-				return nil, err
-			}
-		}
-	}
 	lease, err := op.beginDesktop(ctx, name != "screenshot" && name != "get_window_state")
 	if err != nil {
 		return nil, err
@@ -141,6 +131,15 @@ func (op *operation) linuxComputerCall(ctx context.Context, name string, args js
 				return op.finishDesktop(lease, err, nil, map[string]any{}, nil)
 			}
 			return op.finishDesktop(lease, err, nil, map[string]any{}, readWindowState(lease))
+		}
+	}
+	op.mu.Lock()
+	paced := op.linuxAgentBrowser
+	op.mu.Unlock()
+	if paced {
+		if _, err := op.paceAgentChrome(ctx, 1); err != nil {
+			lease.Finish(true)
+			return nil, err
 		}
 	}
 	var output []byte

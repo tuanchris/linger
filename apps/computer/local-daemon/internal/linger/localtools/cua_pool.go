@@ -104,23 +104,32 @@ func (c *cuaSession) isPooled() bool {
 // closeAndPool drains the Cua session and returns its healthy client to the
 // Manager's idle pool when safe; otherwise closes the client directly.
 func (c *cuaSession) closeAndPool() error {
+	if c == nil || c.isPooled() {
+		return nil
+	}
 	err := c.drain()
 	if err != nil {
 		return err
 	}
 	c.mu.Lock()
+	if c.pooled {
+		c.mu.Unlock()
+		return nil
+	}
 	poolable := !c.lost && c.unknown == nil && c.op != nil && c.op.manager != nil && c.op.manager.openCuaSession == nil && !c.op.cuaUnconfirmed
 	permitted := c.permitted
 	servicePID := c.servicePID
+	client := c.client
 	c.mu.Unlock()
 	if !poolable {
-		return c.client.close()
+		return client.close()
 	}
-	if releaseErr := c.op.manager.releaseIdleCua(c.client, servicePID, permitted); releaseErr != nil {
+	if releaseErr := c.op.manager.releaseIdleCua(client, servicePID, permitted); releaseErr != nil {
 		return errors.Join(err, releaseErr)
 	}
 	c.mu.Lock()
 	c.pooled = true
+	c.client = nil
 	c.mu.Unlock()
 	return nil
 }

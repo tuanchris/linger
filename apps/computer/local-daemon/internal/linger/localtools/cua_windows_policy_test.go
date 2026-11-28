@@ -166,7 +166,10 @@ func TestValidateWindowsOpenURL(t *testing.T) {
 	homeHTML := filepath.Join(homeDir, "notes.html")
 	outsideHTML := filepath.Join(outsideDir, "other.html")
 	workExe := filepath.Join(workDir, "run.ps1")
-	for _, f := range []string{workHTML, homeHTML, outsideHTML, workExe} {
+	workURLShortcut := filepath.Join(workDir, "evil.url")
+	workPy := filepath.Join(workDir, "script.py")
+	workChm := filepath.Join(workDir, "help.chm")
+	for _, f := range []string{workHTML, homeHTML, outsideHTML, workExe, workURLShortcut, workPy, workChm} {
 		if err := os.WriteFile(f, []byte("ok"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -190,7 +193,10 @@ func TestValidateWindowsOpenURL(t *testing.T) {
 		"https://example.com\nfoo",
 		testFileURL(outsideHTML),
 		testFileURL(workExe),
-		testFileURL(workHTML) + ":ads",
+		testFileURL(workURLShortcut),
+		testFileURL(workPy),
+		testFileURL(workChm),
+		"file:///C:/work/report.html:ads",
 	} {
 		if got, err := validateWindowsOpenURL(badURL, workDir, homeDir); err == nil {
 			t.Fatalf("invalid URL %q accepted as %q", badURL, got)

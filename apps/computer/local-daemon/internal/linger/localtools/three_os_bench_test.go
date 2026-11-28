@@ -832,6 +832,9 @@ func attachBenchChromeOverride(t *testing.T, ctx context.Context, m *Manager, ag
 		t.Fatal(mkErr)
 	}
 	chromeCmd := exec.CommandContext(ctx, explicitChrome, "--headless=new", "--remote-debugging-port=0", "--user-data-dir="+chromeProfile, "--no-first-run", "--no-default-browser-check", "about:blank")
+	if runtime.GOOS == "linux" {
+		chromeCmd.Env = withoutEnvKey(os.Environ(), "DBUS_SESSION_BUS_ADDRESS")
+	}
 	if err := chromeCmd.Start(); err != nil {
 		_ = os.RemoveAll(chromeProfile)
 		t.Fatalf("start LINGER_UI_BROWSER_CHROME: %v", err)
@@ -858,6 +861,14 @@ func attachBenchChromeOverride(t *testing.T, ctx context.Context, m *Manager, ag
 		t.Fatal("LINGER_UI_BROWSER_CHROME did not open debugging port")
 	}
 	m.mu.Lock()
-	m.browsers[agentID] = &nativeBrowser{endpoint: "http://127.0.0.1:" + debugPort, done: make(chan struct{})}
+	m.browsers[agentID] = &nativeBrowser{
+		endpoint: "http://127.0.0.1:" + debugPort,
+		stop: func() {
+			if chromeCmd.Process != nil {
+				_ = chromeCmd.Process.Kill()
+			}
+		},
+		done: chromeDone,
+	}
 	m.mu.Unlock()
 }

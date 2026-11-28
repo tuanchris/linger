@@ -2137,6 +2137,9 @@ func (c *cuaSession) endSession(ctx context.Context, label string) error {
 }
 
 func (c *cuaSession) close() error {
+	if c == nil || c.isPooled() {
+		return nil
+	}
 	err := c.drain()
 	if err == nil {
 		err = c.client.close()

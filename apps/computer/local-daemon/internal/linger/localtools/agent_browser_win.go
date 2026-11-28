@@ -28,7 +28,11 @@ type windowsAgentBrowser struct {
 var windowsAgentBrowserLaunch = func(executable string, args []string, env []string) error {
 	cmd := exec.Command(executable, args...)
 	cmd.Env = env
-	return cmd.Start()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
 }
 
 // windowsAgentBrowserWait bounds how long a new Windows browser window may
@@ -147,7 +151,12 @@ func windowsAgentBrowserArgs(b windowsAgentBrowser, profile string, url string) 
 }
 
 func windowsMatchesBrowser(w listedWindowWithPID, b windowsAgentBrowser) bool {
-	hay := strings.ToLower(w.AppName + " " + w.App + " " + w.Title)
+	// Match only process/application identity, never window title, so a user's
+	// editor or terminal whose title mentions "chrome" is never claimed.
+	hay := strings.ToLower(strings.TrimSpace(w.AppName + " " + w.App))
+	if hay == "" {
+		return false
+	}
 	for _, token := range b.AppTokens {
 		if strings.Contains(hay, token) {
 			return true
@@ -269,12 +278,16 @@ func (c *cuaSession) waitWindowsAgentBrowserWindow(ctx context.Context, b window
 			return fresh[0], nil
 		}
 		if len(fresh) > 1 {
+			var siteMatches []listedWindowWithPID
 			for _, w := range fresh {
 				if strings.Contains(strings.ToLower(w.Title), strings.ToLower(site)) {
-					return w, nil
+					siteMatches = append(siteMatches, w)
 				}
 			}
-			return fresh[len(fresh)-1], nil
+			if len(siteMatches) == 1 {
+				return siteMatches[0], nil
+			}
+			return listedWindowWithPID{}, fmt.Errorf("launch_app: %d new %s windows appeared concurrently; refusing to guess which window belongs to the agent", len(fresh), b.Name)
 		}
 		if time.Now().After(deadline) {
 			return listedWindowWithPID{}, fmt.Errorf("launch_app: %s did not show a readable new window for %s within %s", b.Name, site, windowsAgentBrowserWait)

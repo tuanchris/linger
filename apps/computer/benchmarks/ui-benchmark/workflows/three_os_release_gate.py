@@ -119,11 +119,11 @@ stages = [
         "Linux 117 Remote Regression",
         make_os_prompt(
             "Linux117",
-            f"Cross-compile `GOOS=linux GOARCH=amd64 go test -c ./internal/linger/localtools` to /tmp, "
-            f"upload to `{linux_host}:/tmp/linger-gate-run`, start an isolated `Xvfb + dbus-launch + openbox` desktop "
+            f"Cross-compile `GOOS=linux GOARCH=amd64 go test -c ./internal/linger/localtools` to a private mktemp directory, "
+            f"upload to `{linux_host}` under a private `mktemp -d /tmp/linger-gate-XXXXXX` directory, start an isolated `Xvfb + dbus-launch + openbox` desktop "
             "(with `GTK_MODULES=gail:atk-bridge`, `NO_AT_BRIDGE=0`, Playwright Chromium `LINGER_UI_BROWSER_CHROME`), "
             "run `TestThreeOSComputerAndBrowserBench` (including native X11/AT-SPI desktop) plus `run_ab.py` Tier 1/2/3. "
-            "Stop Xvfb/openbox/dbus and delete `/tmp/linger-gate-run` before finishing.",
+            "Stop Xvfb/openbox/dbus and delete that temporary directory before finishing.",
         ),
         STAGE_SCHEMA,
         "Linux 117 Remote Regression",
@@ -183,16 +183,11 @@ if auto_fix and all_blockers:
     )
     log(f"Coordinator fix summary: {fix_summary}")
 
-    failed_indices = [i for i, r in enumerate(results) if r.get("status") != "pass"]
-    if failed_indices:
-        phase("Parallel Re-Verification of Fixed Stages")
-        log(f"Re-verifying {len(failed_indices)} affected stage(s) concurrently.")
-        rerun_items = [stages[i] for i in failed_indices]
-        rerun_results = await parallel(rerun_items, launch_stage)
-        for idx, updated in zip(failed_indices, rerun_results):
-            results[idx] = updated
-        os_results = list(results[:3])
-        gate_result = results[3]
+    phase("Parallel Full Re-Verification After Fixes")
+    log("Re-verifying all 4 stages concurrently after coordinator code changes so no stage keeps stale results.")
+    results = await parallel(stages, launch_stage)
+    os_results = list(results[:3])
+    gate_result = results[3]
 
 phase("Aggregate Release Summary")
 overall_pass = all(r.get("status") == "pass" for r in results)

@@ -99,8 +99,8 @@ func (p *workspacePreview) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rel := strings.TrimPrefix(r.URL.Path, p.prefix)
-	if rel == "" || strings.ContainsRune(rel, '\x00') {
-		http.Error(w, "not found", http.StatusNotFound)
+	if rel == "" || strings.ContainsRune(rel, '\x00') || hasDotSegment(rel) {
+		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
 	candidate := filepath.Join(p.rootReal, filepath.FromSlash(rel))
@@ -114,6 +114,10 @@ func (p *workspacePreview) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !pathWithinRoot(p.rootReal, realTarget) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	if relReal, relErr := filepath.Rel(p.rootReal, realTarget); relErr != nil || hasDotSegment(filepath.ToSlash(relReal)) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
@@ -133,7 +137,17 @@ func (p *workspacePreview) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob:; connect-src 'self'")
 	http.ServeContent(w, r, info.Name(), info.ModTime(), f)
+}
+
+func hasDotSegment(slashPath string) bool {
+	for _, seg := range strings.Split(slashPath, "/") {
+		if strings.HasPrefix(seg, ".") && seg != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func previewContentType(path string) string {

@@ -261,12 +261,13 @@ const bridgeBytecode = compiler.compile(`(() => {
       if (typeof url === 'string') {
         const target = url.trim();
         const forceReload = Boolean(opts && typeof opts === 'object' && opts.reload === true);
-        if (!forceReload && target && lastPageURL && lastPageURL === target) {
+        const isHTTP = /^https?:\\/\\//i.test(target);
+        if (!forceReload && isHTTP && target && lastPageURL && lastPageURL === target) {
           const current = await read();
           if (extractPageURL(current.text) === target) return current;
         }
         await b.navigate({url: target});
-        lastPageURL = target;
+        lastPageURL = isHTTP ? target : '';
       } else if (url !== undefined) {
         await b.navigate({url});
       }

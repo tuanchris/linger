@@ -247,7 +247,9 @@ func (b *nativeBrowser) close() error {
 		return b.cleanupError()
 	default:
 	}
-	b.stop()
+	if b.stop != nil {
+		b.stop()
+	}
 	select {
 	case <-b.done:
 		return b.cleanupError()

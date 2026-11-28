@@ -219,8 +219,15 @@ def run_codex_turn(
     """Execute one fresh Codex app-server turn for either Linger or Stock Codex."""
     codex_home = Path.home() / ".codex"
     if arm == "linger":
-        args = [
-            codex_bin,
+        args = [codex_bin]
+        if linger_endpoint:
+            args += [
+                "-c",
+                f"mcp_servers.computer.url={json.dumps(linger_endpoint)}",
+                "-c",
+                'mcp_servers.computer.default_tools_approval_mode="approve"',
+            ]
+        args += [
             "app-server",
             "--disable",
             "plugins",
@@ -242,13 +249,6 @@ def run_codex_turn(
             "agents.enabled=false",
         ]:
             args += ["-c", opt]
-        if linger_endpoint:
-            args += [
-                "-c",
-                f"mcp_servers.computer.url={json.dumps(linger_endpoint)}",
-                "-c",
-                'mcp_servers.computer.default_tools_approval_mode="approve"',
-            ]
         thread_config = {
             "model_reasoning_effort": effort,
             "mcp_servers": {
@@ -260,8 +260,34 @@ def run_codex_turn(
         }
         approval_policy = "on-request"
     else:
-        args = [codex_bin, "-c", "features.code_mode_host=true", "app-server", "--listen", "stdio://"]
         linux_mcp = None
+        pre_args = [codex_bin, "-c", "features.code_mode_host=true"]
+        if sys.platform.startswith("linux"):
+            # Official Codex Desktop / Sky CUA is not shipped for Linux; when the bundled
+            # unified-computer-use plugin is absent, attach Playwright MCP so Stock Codex can
+            # still run live browser benchmarks head-to-head against Linger on Linux.
+            has_bundled = (codex_home / "plugins" / "cache" / "openai-bundled" / "unified-computer-use").is_dir()
+            if not has_bundled:
+                pw_args = [default_playwright_entry(), "--isolated", "--no-sandbox"]
+                chrome_override = os.environ.get("LINGER_UI_BROWSER_CHROME", "").strip()
+                if chrome_override and Path(chrome_override).is_file():
+                    pw_args += ["--executable-path", chrome_override]
+                linux_mcp = {
+                    "playwright": {
+                        "command": default_node_bin(),
+                        "args": pw_args,
+                        "default_tools_approval_mode": "approve",
+                    }
+                }
+                pre_args += [
+                    "-c",
+                    f"mcp_servers.playwright.command={json.dumps(linux_mcp['playwright']['command'])}",
+                    "-c",
+                    f"mcp_servers.playwright.args={json.dumps(linux_mcp['playwright']['args'])}",
+                    "-c",
+                    'mcp_servers.playwright.default_tools_approval_mode="approve"',
+                ]
+        args = pre_args + ["app-server", "--listen", "stdio://"]
         if sys.platform == "darwin":
             args += [
                 "--plugin-mcp-launch-cwd",
@@ -288,27 +314,6 @@ def run_codex_turn(
             ]
             if node_repl:
                 args += ["--mcp-launch-cwd", "node_repl", node_repl, str(codex_home)]
-        elif sys.platform.startswith("linux"):
-            # Official Codex Desktop / Sky CUA is not shipped for Linux; when the bundled
-            # unified-computer-use plugin is absent, attach Playwright MCP so Stock Codex can
-            # still run live browser benchmarks head-to-head against Linger on Linux.
-            has_bundled = (codex_home / "plugins" / "cache" / "openai-bundled" / "unified-computer-use").is_dir()
-            if not has_bundled:
-                pw_args = [default_playwright_entry(), "--isolated", "--no-sandbox"]
-                chrome_override = os.environ.get("LINGER_UI_BROWSER_CHROME", "").strip()
-                if chrome_override and Path(chrome_override).is_file():
-                    pw_args += ["--executable-path", chrome_override]
-                linux_mcp = {
-                    "playwright": {
-                        "command": default_node_bin(),
-                        "args": pw_args,
-                        "default_tools_approval_mode": "approve",
-                    }
-                }
-            else:
-                linux_mcp = None
-        else:
-            linux_mcp = None
         for opt in [
             "features.memories=false",
             "features.memory_tool=false",
@@ -322,15 +327,6 @@ def run_codex_turn(
         thread_config = {"model_reasoning_effort": effort}
         if sys.platform.startswith("linux") and linux_mcp:
             thread_config["mcp_servers"] = linux_mcp
-            pw_cfg = linux_mcp["playwright"]
-            args += [
-                "-c",
-                f"mcp_servers.playwright.command={json.dumps(pw_cfg['command'])}",
-                "-c",
-                f"mcp_servers.playwright.args={json.dumps(pw_cfg['args'])}",
-                "-c",
-                'mcp_servers.playwright.default_tools_approval_mode="approve"',
-            ]
         approval_policy = "never"
 
     proc = subprocess.Popen(
@@ -937,7 +933,8 @@ def main():
             host_bin = Path(args.host_bin).resolve()
         else:
             suffix = ".exe" if sys.platform == "win32" else ""
-            host_bin = build_host_binary(Path(tempfile.gettempdir()) / f"linger-bench-host{suffix}")
+            host_tmp_dir = Path(tempfile.mkdtemp(prefix="linger-bench-host-"))
+            host_bin = build_host_binary(host_tmp_dir / f"linger-bench-host{suffix}")
 
     if args.tier == "tier1":
         run_tier1(args, host_bin, cua_path)

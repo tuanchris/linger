@@ -76,6 +76,22 @@ func TestPickWindowsAgentBrowserRespectsDefaultProgIDAndSelectors(t *testing.T) 
 	if prof := windowsBrowserLastUsedProfile(userData); prof != "Profile 3" {
 		t.Fatalf("profile=%q, want Profile 3", prof)
 	}
+
+	// Verify window matching uses process/app name only, never window title.
+	editorWin := listedWindowWithPID{
+		listedWindow: listedWindow{AppName: "Code", Title: "agent_chrome.go - Visual Studio Code"},
+		App:          "Code.exe",
+	}
+	chromeWin := listedWindowWithPID{
+		listedWindow: listedWindow{AppName: "Google Chrome", Title: "New Tab"},
+		App:          "chrome.exe",
+	}
+	if windowsMatchesBrowser(editorWin, gotChrome) {
+		t.Fatal("windowsMatchesBrowser matched an editor window by title")
+	}
+	if !windowsMatchesBrowser(chromeWin, gotChrome) {
+		t.Fatal("windowsMatchesBrowser failed to match chrome.exe")
+	}
 }
 
 func TestLinuxAgentBrowserLaunchPacingBlockerAndSiteLock(t *testing.T) {

@@ -45,6 +45,16 @@ func TestWorkspacePreviewRewritesAndServesWorkspaceFilesOnly(t *testing.T) {
 	if err := os.WriteFile(secretPath, []byte("secret"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	dotEnvPath := filepath.Join(workDir, ".env")
+	if err := os.WriteFile(dotEnvPath, []byte("SECRET=1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(workDir, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, ".git", "config"), []byte("[core]"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	escapeLink := filepath.Join(workDir, "escape.html")
 	symlinkCreated := os.Symlink(secretPath, escapeLink) == nil
 
@@ -82,8 +92,18 @@ func TestWorkspacePreviewRewritesAndServesWorkspaceFilesOnly(t *testing.T) {
 	}
 	body, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || string(body) != "<h1>Preview OK</h1>" || !strings.Contains(resp.Header.Get("Content-Type"), "text/html") {
-		t.Fatalf("html fetch: status=%d ct=%q body=%q", resp.StatusCode, resp.Header.Get("Content-Type"), body)
+	if resp.StatusCode != http.StatusOK || string(body) != "<h1>Preview OK</h1>" || !strings.Contains(resp.Header.Get("Content-Type"), "text/html") || !strings.Contains(resp.Header.Get("Content-Security-Policy"), "connect-src 'self'") {
+		t.Fatalf("html fetch: status=%d ct=%q csp=%q body=%q", resp.StatusCode, resp.Header.Get("Content-Type"), resp.Header.Get("Content-Security-Policy"), body)
+	}
+	for _, hidden := range []string{".env", ".git/config"} {
+		hResp, err := http.Get(op.preview.baseURL + hidden)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = hResp.Body.Close()
+		if hResp.StatusCode != http.StatusForbidden {
+			t.Fatalf("hidden path %q status = %d, want 403", hidden, hResp.StatusCode)
+		}
 	}
 	jsURL := strings.Replace(strings.Split(out.URL, "?")[0], "index.html", "app.mjs", 1)
 	jsResp, err := http.Get(jsURL)
@@ -120,7 +140,7 @@ func TestWorkspacePreviewRewritesAndServesWorkspaceFilesOnly(t *testing.T) {
 	badURLs := []string{
 		testFileURL(secretPath),
 		"file://evil-host/share/secret.html",
-		testFileURL(htmlPath) + ":stream",
+		"file:///C:/workspace/index.html:stream",
 	}
 	if symlinkCreated {
 		badURLs = append(badURLs, testFileURL(escapeLink))

@@ -265,8 +265,11 @@ func (op *operation) closeLinux() error {
 		cancel()
 		if resetErr == nil {
 			client := op.linux
+			if releaseErr := op.manager.releaseIdleLinux(client); releaseErr != nil {
+				return errors.Join(releaseErr, mcpproxy.ErrCleanupUnconfirmed)
+			}
 			op.linux = nil
-			return op.manager.releaseIdleLinux(client)
+			return nil
 		}
 	}
 	err := op.linux.close()
