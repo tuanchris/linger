@@ -158,6 +158,12 @@ export function createHttpTeamHubClient(
 
 const externalSourceClientMethods = [
   "completeExternalConnectionAuthorization",
+  "createCustomMcpServer",
+  "deleteCustomMcpServer",
+  "listCustomMcpServers",
+  "listCustomMcpServerAgentAccess",
+  "setCustomMcpServerAgentAccess",
+  "updateCustomMcpServer",
   "createExternalConnection",
   "createExternalConnectionReauthorization",
   "createExternalConnectionStatusCheck",

@@ -117,6 +117,13 @@ export type TeamHubExternalConnectionList =
   components["schemas"]["ExternalConnectionList"];
 export type TeamHubExternalConnectionAgentAccess =
   components["schemas"]["ExternalConnectionAgentAccess"];
+export type TeamHubCustomMcpServer = components["schemas"]["CustomMcpServer"];
+export type TeamHubCustomMcpServerList =
+  components["schemas"]["CustomMcpServerList"];
+export type TeamHubCreateCustomMcpServerInput =
+  components["schemas"]["CreateCustomMcpServerRequest"];
+export type TeamHubUpdateCustomMcpServerInput =
+  components["schemas"]["UpdateCustomMcpServerRequest"];
 export type TeamHubExternalConnectionAgentAccessList =
   components["schemas"]["ExternalConnectionAgentAccessList"];
 export type TeamHubDisconnectExternalConnectionInput =

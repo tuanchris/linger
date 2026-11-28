@@ -222,4 +222,39 @@ export const connectorMessages = defineMessages("connectors", {
   loadingAccess: "Loading access...",
   retryAccess: "Retry access",
   allowAgentAccess: "Allow Agent access to {account}",
+
+  // Custom MCP servers
+  customMcpHeading: "Custom MCP servers",
+  customMcpDescription:
+    "Streamable HTTP MCP servers you add. Each Agent you grant one sees its tools.",
+  customMcpAdd: "Add server",
+  customMcpEmpty: "No custom MCP servers yet.",
+  customMcpToolCount: "Tools: {count}",
+  customMcpTokenSaved: "Token saved",
+  customMcpManage: "Manage {name}",
+  customMcpAddTitle: "Add a custom MCP server",
+  customMcpEditTitle: "Custom MCP server",
+  customMcpName: "Name",
+  customMcpNameHint:
+    "Lowercase letters, digits, - and _. Agents see its tools as mcp__name__tool.",
+  customMcpUrl: "Server URL",
+  customMcpUrlHint:
+    "A Streamable HTTP endpoint, http:// or https://. Linger checks it and lists its tools before saving.",
+  customMcpToken: "Bearer token (optional)",
+  customMcpTokenKeep: "Leave empty to keep the saved token.",
+  customMcpRemoveToken: "Remove the saved token",
+  customMcpHttpWarning:
+    "This server uses http://, so the token is sent unencrypted.",
+  customMcpTokenStorageUnavailable:
+    "This deployment cannot save tokens. Set TEAMHUB_SECRET_ENCRYPTION_KEY to add one.",
+  customMcpSave: "Check and save",
+  customMcpSaving: "Checking server...",
+  customMcpDelete: "Delete server",
+  customMcpDeleteFailed: "The server could not be deleted.",
+  customMcpSaveFailed: "The server could not be saved.",
+  customMcpTools: "Tools",
+  customMcpAgents: "Agents that may use it",
+  customMcpNoAgents: "No Agent can be granted this server yet.",
+  customMcpAgentAccessFor: "Let {agent} use {name}",
+  customMcpAgentsUnavailable: "Agent access could not be loaded.",
 });

@@ -1236,6 +1236,10 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
     .on("GET", "/v0/external-connections", () => ({
       connections: seed.externalSources.connections,
     }))
+    .on("GET", "/v0/custom-mcp-servers", () => ({
+      servers: [],
+      token_storage_available: true,
+    }))
     .on("GET", "/v0/web-search/backends", ({ query }) =>
       query.get("include_quota") === "false"
         ? {

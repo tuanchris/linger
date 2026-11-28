@@ -28,6 +28,10 @@ build:assets` to check the initial JS budget.
   with `include_quota=false`, so it never makes TeamHub call a provider; the
   Connectors Web search group reads it with live quota. Saving a key or the
   default from either refreshes both.
+- `src/features/apps/custom-mcp-servers.tsx`: the Connectors page's Custom MCP
+  servers group, shown under the All filter. Its dialog adds or edits a server
+  (TeamHub checks it before saving), warns when a token would go to an
+  `http://` URL, and grants each eligible Agent with a switch.
 - `src/features/local-models`: Settings › Models (`settings/models?computer=<id>`).
   Its tabs read and switch the Computer's model source (Local model, BYOK)
   through TeamHub's `model-source` API, which asks the Computer live; the page

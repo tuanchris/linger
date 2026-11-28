@@ -224,6 +224,7 @@ describe("Connected apps", () => {
       "Productivity",
       "Messaging",
       "Web search",
+      "Custom MCP servers",
     ]);
     const sectionApps = (name: string) =>
       within(screen.getByRole("region", { name }))

@@ -84,3 +84,28 @@ export function isExternalSourceAccountQuery(queryKey: readonly unknown[]) {
         queryKey[2] === "external-connections"))
   );
 }
+
+export function customMcpServersQueryKey() {
+  return ["teamhub", "custom-mcp-servers"] as const;
+}
+
+export function customMcpServersQueryOptions(
+  client: TeamHubExternalSourceClient,
+) {
+  return queryOptions({
+    queryFn: () => client.listCustomMcpServers(),
+    queryKey: customMcpServersQueryKey(),
+    retry: false,
+  });
+}
+
+export function customMcpAgentAccessQueryOptions(
+  client: TeamHubExternalSourceClient,
+  serverId: string,
+) {
+  return queryOptions({
+    queryFn: () => client.listCustomMcpServerAgentAccess(serverId),
+    queryKey: [...customMcpServersQueryKey(), serverId, "agent-grants"],
+    retry: false,
+  });
+}

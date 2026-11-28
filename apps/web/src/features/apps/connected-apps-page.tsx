@@ -43,6 +43,7 @@ import {
   externalConnectionsQueryOptions,
 } from "./connected-apps-queries";
 import { ConnectAppStatus, useConnectAppFlow } from "./connect-app-flow";
+import { CustomMcpSection } from "./custom-mcp-servers";
 import { connectorMessages as m } from "./connectors.messages";
 import { WebSearchSection } from "./web-search-connectors";
 
@@ -259,6 +260,9 @@ export function ConnectedAppsPage() {
                 heading={!searchFilter}
                 list={webSearch}
               />
+            ) : null}
+            {effectiveFilter === "all" ? (
+              <CustomMcpSection className="mt-7" />
             ) : null}
           </>
         )}

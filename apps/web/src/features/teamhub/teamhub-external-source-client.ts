@@ -1,6 +1,10 @@
 import { desktopConnectorOAuth } from "@/features/apps/desktop-connector-oauth";
 
 import type {
+  TeamHubCreateCustomMcpServerInput,
+  TeamHubCustomMcpServer,
+  TeamHubCustomMcpServerList,
+  TeamHubUpdateCustomMcpServerInput,
   TeamHubDisconnectExternalConnectionInput,
   TeamHubExternalAppKey,
   TeamHubExternalAppList,
@@ -30,6 +34,25 @@ export interface TeamHubExternalSourceClient {
   createExternalConnection(
     appKey: TeamHubExternalAppKey,
   ): Promise<TeamHubExternalConnection>;
+  /** TeamHub checks the server and lists its tools before saving it. */
+  createCustomMcpServer(
+    input: TeamHubCreateCustomMcpServerInput,
+  ): Promise<TeamHubCustomMcpServer>;
+  deleteCustomMcpServer(serverId: string): Promise<void>;
+  listCustomMcpServers(): Promise<TeamHubCustomMcpServerList>;
+  listCustomMcpServerAgentAccess(
+    serverId: string,
+  ): Promise<TeamHubExternalConnectionAgentAccessList>;
+  setCustomMcpServerAgentAccess(
+    serverId: string,
+    agentActorId: string,
+    granted: boolean,
+  ): Promise<TeamHubExternalConnectionAgentAccess>;
+  /** Checks the server again and replaces its tool list. */
+  updateCustomMcpServer(
+    serverId: string,
+    input: TeamHubUpdateCustomMcpServerInput,
+  ): Promise<TeamHubCustomMcpServer>;
   createExternalConnectionReauthorization(
     connectionId: string,
     expectedRevision: number,
@@ -99,6 +122,38 @@ export function createHttpTeamHubExternalSourceClient(
           body: connectedAccountId
             ? { connected_account_id: connectedAccountId }
             : {},
+        }),
+      ),
+    createCustomMcpServer: (body) =>
+      data(api.POST("/v0/custom-mcp-servers", { body })),
+    deleteCustomMcpServer: (customMcpServerId) =>
+      done(
+        api.DELETE("/v0/custom-mcp-servers/{customMcpServerId}", {
+          params: { path: { customMcpServerId } },
+        }),
+      ),
+    listCustomMcpServers: () => data(api.GET("/v0/custom-mcp-servers")),
+    listCustomMcpServerAgentAccess: (customMcpServerId) =>
+      data(
+        api.GET("/v0/custom-mcp-servers/{customMcpServerId}/agent-grants", {
+          params: { path: { customMcpServerId } },
+        }),
+      ),
+    setCustomMcpServerAgentAccess: (customMcpServerId, agentActorId, granted) =>
+      data(
+        api.PUT(
+          "/v0/custom-mcp-servers/{customMcpServerId}/agent-grants/{agentActorId}",
+          {
+            params: { path: { customMcpServerId, agentActorId } },
+            body: { granted },
+          },
+        ),
+      ),
+    updateCustomMcpServer: (customMcpServerId, body) =>
+      data(
+        api.PATCH("/v0/custom-mcp-servers/{customMcpServerId}", {
+          params: { path: { customMcpServerId } },
+          body,
         }),
       ),
     createExternalConnection: async (appKey) =>
