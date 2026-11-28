@@ -119,6 +119,116 @@ def stop_process_tree(proc: subprocess.Popen | None):
             pass
 
 
+def detect_windows_browser(prefer: str = "auto") -> tuple[str, str]:
+    """Return (browser_name, executable_path) for Windows Chrome/Edge auto-selection."""
+    env_browser = os.environ.get("LINGER_UI_BROWSER_CHROME", "").strip()
+    if env_browser and Path(env_browser).is_file():
+        name = "chrome" if "chrome" in Path(env_browser).name.lower() else "edge"
+        if prefer == "auto" or prefer == name:
+            return name, env_browser
+
+    local = Path(os.environ.get("LOCALAPPDATA", ""))
+    chrome_cands = [
+        Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+        Path(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+        local / "Google" / "Chrome" / "Application" / "chrome.exe",
+    ]
+    edge_cands = [
+        Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+        Path(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
+    ]
+    chrome_path = next((str(p) for p in chrome_cands if p.is_file()), "")
+    edge_path = next((str(p) for p in edge_cands if p.is_file()), "")
+
+    if prefer == "chrome":
+        if not chrome_path:
+            raise RuntimeError("Windows Chrome requested (--win-browser chrome) but chrome.exe was not found")
+        return "chrome", chrome_path
+    if prefer == "edge":
+        if not edge_path:
+            raise RuntimeError("Windows Edge requested (--win-browser edge) but msedge.exe was not found")
+        return "edge", edge_path
+    if chrome_path:
+        return "chrome", chrome_path
+    if edge_path:
+        return "edge", edge_path
+    return "", ""
+
+
+def windows_codex_capabilities(codex_home: Path) -> dict[str, object]:
+    """Detect native @oai/sky and browser extension availability for Stock Codex on Windows."""
+    cua_base = Path(os.environ.get("LOCALAPPDATA", "")) / "OpenAI" / "Codex" / "runtimes" / "cua_node"
+    node_repl = ""
+    has_sky = False
+    if cua_base.is_dir():
+        for exe in sorted(cua_base.glob("*/bin/node_repl.exe"), reverse=True):
+            node_repl = str(exe)
+            if (exe.parent / "node_modules" / "@oai" / "sky").is_dir():
+                has_sky = True
+            break
+
+    browser_service = ""
+    for cand in [
+        *sorted((codex_home / "plugins" / "cache" / "openai-bundled" / "browser").glob("*/scripts/browser-service.mjs"), reverse=True),
+        codex_home / ".tmp" / "bundled-marketplaces" / "openai-bundled" / "plugins" / "browser" / "scripts" / "browser-service.mjs",
+    ]:
+        if cand.is_file():
+            browser_service = str(cand)
+            break
+
+    chrome_user_data = Path(os.environ.get("LOCALAPPDATA", "")) / "Google" / "Chrome" / "User Data"
+    has_chrome_profile = chrome_user_data.is_dir()
+    return {
+        "node_repl": node_repl,
+        "has_sky": has_sky,
+        "browser_service": browser_service,
+        "has_chrome_profile": has_chrome_profile,
+    }
+
+
+def stock_codex_dev_instructions(
+    base_instr: str,
+    *,
+    win_browser_mode: str = "auto",
+    codex_home: Path | None = None,
+) -> str:
+    """Build platform-appropriate Stock Codex developer instructions."""
+    if sys.platform == "darwin":
+        return (
+            "Use your built-in computer-use / browser automation tool (cua_repl) on the visible test interface. "
+            "For web URLs open a browser tab in your available browser (Chrome or in-app browser). "
+            "For native desktop windows, locate the named app/window via your desktop UI tools. "
+            + base_instr
+        )
+    if sys.platform == "win32":
+        home = codex_home or Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
+        caps = windows_codex_capabilities(home)
+        parts = []
+        if caps["has_sky"]:
+            parts.append(
+                "For native Windows desktop windows, use your built-in Windows Computer Use runtime (@oai/sky) "
+                "inside mcp__node_repl__js:\n"
+                "  if (!globalThis.sky) { const { sky } = await import('@oai/sky'); globalThis.sky = sky; }\n"
+                "Call await sky.list_windows() to find the target window object (pass that window object to "
+                "sky.get_window_state({ window }), sky.click({ window, ... }), sky.set_value({ window, ... }), "
+                "sky.type_text({ window, text }), sky.press_key({ window, key }), sky.scroll({ window, ... })). "
+                "Use nodeRepl.write(...) to print results."
+            )
+        browser_name, _ = detect_windows_browser(win_browser_mode)
+        if browser_name:
+            parts.append(
+                f"For web URLs (http://, https://, file://), use your attached playwright MCP browser tools "
+                f"(backed by {browser_name}) to navigate, snapshot, click, fill, and read the visible page."
+            )
+        parts.append(base_instr)
+        return "\n\n".join(parts)
+    return (
+        "Use your attached playwright MCP browser tools for web URLs, or your built-in desktop UI tools "
+        "on the visible test interface. "
+        + base_instr
+    )
+
+
 def default_node_bin():
     env_node = os.environ.get("LINGER_NODE") or os.environ.get("LINGER_PLAYWRIGHT_COMPAT_NODE")
     if env_node and Path(env_node).is_file():
@@ -215,9 +325,10 @@ def run_codex_turn(
     effort: str,
     timeout_s: float,
     linger_endpoint: str | None = None,
+    win_browser_mode: str = "auto",
 ):
     """Execute one fresh Codex app-server turn for either Linger or Stock Codex."""
-    codex_home = Path.home() / ".codex"
+    codex_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
     if arm == "linger":
         args = [codex_bin]
         if linger_endpoint:
@@ -259,8 +370,18 @@ def run_codex_turn(
             }
         approval_policy = "on-request"
     else:
-        linux_mcp = None
+        extra_mcp = None
         pre_args = [codex_bin, "-c", "features.code_mode_host=true"]
+        for opt in [
+            "features.memories=false",
+            "features.memory_tool=false",
+            "features.image_generation=false",
+            "project_root_markers=[]",
+            "features.multi_agent=false",
+            "features.multi_agent_v2=false",
+            "agents.enabled=false",
+        ]:
+            pre_args += ["-c", opt]
         if sys.platform.startswith("linux"):
             # Official Codex Desktop / Sky CUA is not shipped for Linux; when the bundled
             # unified-computer-use plugin is absent, attach Playwright MCP so Stock Codex can
@@ -271,21 +392,37 @@ def run_codex_turn(
                 chrome_override = os.environ.get("LINGER_UI_BROWSER_CHROME", "").strip()
                 if chrome_override and Path(chrome_override).is_file():
                     pw_args += ["--executable-path", chrome_override]
-                linux_mcp = {
+                extra_mcp = {
                     "playwright": {
                         "command": default_node_bin(),
                         "args": pw_args,
                         "default_tools_approval_mode": "approve",
                     }
                 }
-                pre_args += [
-                    "-c",
-                    f"mcp_servers.playwright.command={json.dumps(linux_mcp['playwright']['command'])}",
-                    "-c",
-                    f"mcp_servers.playwright.args={json.dumps(linux_mcp['playwright']['args'])}",
-                    "-c",
-                    'mcp_servers.playwright.default_tools_approval_mode="approve"',
-                ]
+        elif sys.platform == "win32":
+            # Windows Codex Desktop's in-app browser (iab) depends on the Electron GUI's
+            # private pipe and Chrome extension requires Chrome. Attach Playwright MCP backed
+            # by the selected Windows browser (Edge or Chrome) alongside native node_repl/@oai/sky
+            # so Stock Codex can run both Web and native Windows desktop benchmarks head-to-head.
+            _, browser_exe = detect_windows_browser(win_browser_mode)
+            if browser_exe:
+                pw_args = [default_playwright_entry(), "--isolated", "--no-sandbox", "--executable-path", browser_exe]
+                extra_mcp = {
+                    "playwright": {
+                        "command": default_node_bin(),
+                        "args": pw_args,
+                        "default_tools_approval_mode": "approve",
+                    }
+                }
+        if extra_mcp and "playwright" in extra_mcp:
+            pre_args += [
+                "-c",
+                f"mcp_servers.playwright.command={json.dumps(extra_mcp['playwright']['command'])}",
+                "-c",
+                f"mcp_servers.playwright.args={json.dumps(extra_mcp['playwright']['args'])}",
+                "-c",
+                'mcp_servers.playwright.default_tools_approval_mode="approve"',
+            ]
         args = pre_args + ["app-server", "--listen", "stdio://"]
         if sys.platform == "darwin":
             args += [
@@ -299,12 +436,8 @@ def run_codex_turn(
                 str(codex_home),
             ]
         elif sys.platform == "win32":
-            node_repl = None
-            cua_base = Path(os.environ.get("LOCALAPPDATA", "")) / "OpenAI" / "Codex" / "runtimes" / "cua_node"
-            if cua_base.is_dir():
-                for exe in sorted(cua_base.glob("*/bin/node_repl.exe"), reverse=True):
-                    node_repl = str(exe)
-                    break
+            caps = windows_codex_capabilities(codex_home)
+            node_repl = str(caps["node_repl"])
             args += [
                 "--plugin-mcp-launch-cwd",
                 "unified-computer-use@openai-bundled",
@@ -313,19 +446,9 @@ def run_codex_turn(
             ]
             if node_repl:
                 args += ["--mcp-launch-cwd", "node_repl", node_repl, str(codex_home)]
-        for opt in [
-            "features.memories=false",
-            "features.memory_tool=false",
-            "features.image_generation=false",
-            "project_root_markers=[]",
-            "features.multi_agent=false",
-            "features.multi_agent_v2=false",
-            "agents.enabled=false",
-        ]:
-            args += ["-c", opt]
         thread_config = {"model_reasoning_effort": effort}
-        if sys.platform.startswith("linux") and linux_mcp:
-            thread_config["mcp_servers"] = linux_mcp
+        if extra_mcp:
+            thread_config["mcp_servers"] = extra_mcp
         approval_policy = "never"
 
     codex_env = os.environ.copy()
@@ -637,12 +760,7 @@ def run_tier1(args, host_bin: Path | None, cua_path: str):
                         linger_url = hinfo["url"]
                         dev_instr = hinfo["tool_guide"] + "\n\n" + dev_instr
                     else:
-                        dev_instr = (
-                            "Use your built-in computer-use / browser automation tool (cua_repl) on the visible test interface. "
-                            "For web URLs open a browser tab in your available browser (Chrome or in-app browser). "
-                            "For native desktop windows, locate the named app/window via your desktop UI tools. "
-                            + dev_instr
-                        )
+                        dev_instr = stock_codex_dev_instructions(dev_instr, win_browser_mode=args.win_browser)
                     t0 = time.monotonic()
                     res = run_codex_turn(
                         arm=arm,
@@ -655,6 +773,7 @@ def run_tier1(args, host_bin: Path | None, cua_path: str):
                         effort=args.effort,
                         timeout_s=args.timeout,
                         linger_endpoint=linger_url,
+                        win_browser_mode=args.win_browser,
                     )
                     extra_meta = {"task": case_id}
                     if not manifest[case_id].get("port"):
@@ -741,11 +860,7 @@ def run_tier2(args, host_bin: Path | None, cua_path: str):
                         linger_url = hinfo["url"]
                         dev_instr = hinfo["tool_guide"] + "\n\n" + dev_instr
                     else:
-                        dev_instr = (
-                            "Use your built-in computer-use / browser automation tool (cua_repl). "
-                            "For web URLs open a browser tab in your available browser (Chrome or in-app browser). "
-                            + dev_instr
-                        )
+                        dev_instr = stock_codex_dev_instructions(dev_instr, win_browser_mode=args.win_browser)
                     res = run_codex_turn(
                         arm=arm,
                         codex_bin=args.codex_bin,
@@ -757,6 +872,7 @@ def run_tier2(args, host_bin: Path | None, cua_path: str):
                         effort=args.effort,
                         timeout_s=args.timeout,
                         linger_endpoint=linger_url,
+                        win_browser_mode=args.win_browser,
                     )
                     write_trial_files(trial_dir, arm, round_idx, prompt, res, suite_meta={"seed": seed, "os": os_key})
                 finally:
@@ -857,11 +973,7 @@ def run_tier3(args, host_bin: Path | None, cua_path: str):
                         linger_url = hinfo["url"]
                         dev_instr = hinfo["tool_guide"] + "\n\n" + dev_instr
                     else:
-                        dev_instr = (
-                            "Use your built-in computer-use / browser automation tool (cua_repl). "
-                            "For web URLs open a browser tab in your available browser (Chrome or in-app browser). "
-                            + dev_instr
-                        )
+                        dev_instr = stock_codex_dev_instructions(dev_instr, win_browser_mode=args.win_browser)
                     res = run_codex_turn(
                         arm=arm,
                         codex_bin=args.codex_bin,
@@ -873,6 +985,7 @@ def run_tier3(args, host_bin: Path | None, cua_path: str):
                         effort=args.effort,
                         timeout_s=args.timeout,
                         linger_endpoint=linger_url,
+                        win_browser_mode=args.win_browser,
                     )
                     write_trial_files(trial_dir, arm, round_idx, prompt, res, suite_meta={"seed": seed})
                 finally:
@@ -930,8 +1043,16 @@ def main():
     parser.add_argument("--suite20-dir", default=os.environ.get("LINGER_BENCH_SUITE20_DIR", ""))
     parser.add_argument("--host-bin", default="", help="Optional prebuilt localtools test binary")
     parser.add_argument("--codex-bin", default=default_codex_bin())
+    parser.add_argument("--win-browser", default="auto", choices=["auto", "edge", "chrome"])
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args()
+
+    if sys.platform == "win32":
+        win_browser_name, win_browser_exe = detect_windows_browser(args.win_browser)
+        if win_browser_exe and not os.environ.get("LINGER_UI_BROWSER_CHROME"):
+            os.environ["LINGER_UI_BROWSER_CHROME"] = win_browser_exe
+        if win_browser_name:
+            print(f"[WIN] Browser backend: {win_browser_name} ({win_browser_exe})", flush=True)
 
     host_bin = None
     cua_path = default_cua_path()
