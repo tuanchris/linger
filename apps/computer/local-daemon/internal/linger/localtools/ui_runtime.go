@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -63,7 +64,9 @@ type uiExecution struct {
 	blocked   map[string]bool
 	receipts  []uiDispatchReceipt
 	// driverFailed records that a driver call of this execution failed.
-	driverFailed bool
+	driverFailed   bool
+	lastDriverErr  error
+	lastDriverCode string
 	// browserDispatched records whether this execution dispatched a browser call
 	// past token validation; pure pre-dispatch JS throws keep an already
 	// delivered viewportObservation valid for the next retry.
@@ -213,6 +216,8 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 	defer stop()
 	u.receipts = nil
 	u.driverFailed = false
+	u.lastDriverErr = nil
+	u.lastDriverCode = ""
 	u.browserDispatched = false
 	u.lastResults = map[string]json.RawMessage{}
 	u.syncImageGeneration(u.engine.Generation(), false)
@@ -252,6 +257,24 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 			}
 		}
 		summary["error"] = err.Error()
+		errCode := extractUIErrorCode(err.Error())
+		classErr := err
+		if u.driverFailed && u.lastDriverErr != nil {
+			driverMsg := strings.TrimSpace(u.lastDriverErr.Error())
+			if driverMsg != "" && strings.Contains(err.Error(), driverMsg) {
+				classErr = u.lastDriverErr
+				if errCode == "" {
+					errCode = u.lastDriverCode
+				}
+			}
+		}
+		if errCode == "" && isUnknownActionError(classErr) {
+			errCode = "COMPUTER_ACTION_UNKNOWN"
+		}
+		summary["escalation"] = classifyUIEscalation(classErr, errCode)
+		if errCode != "" {
+			summary["error_code"] = errCode
+		}
 		summary["last_results"] = u.lastResults
 		// A failed driver call carries its own code, such as a missing
 		// permission; only a failure of the script itself gets this hint.
@@ -286,6 +309,9 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 			if expandErr != nil {
 				err = errors.Join(err, expandErr)
 				summary["error"] = err.Error()
+				if _, hasEscalation := summary["escalation"]; !hasEscalation {
+					summary["escalation"] = classifyUIEscalation(err, extractUIErrorCode(err.Error()))
+				}
 				return false
 			}
 			lastWindow = candidate
@@ -360,6 +386,8 @@ func (u *uiExecution) loopGuardReply(message string) json.RawMessage {
 		"value":      nil,
 		"receipts":   []uiDispatchReceipt{},
 		"error":      message,
+		"error_code": "UI_LOOP_GUARD",
+		"escalation": "stop",
 	}
 	if len(u.unknown) > 0 {
 		summary["unknown_actions"] = u.unknown
@@ -371,6 +399,106 @@ func (u *uiExecution) loopGuardReply(message string) json.RawMessage {
 		"structuredContent": summary,
 	})
 	return result
+}
+
+var (
+	errViewportExpired       = errors.New("browser viewport observation expired; observe again")
+	errUIModalityUnsupported = errors.New("UI namespace is unavailable; call ui.help()")
+	errUIReviewDenied        = errors.New("UI action review denied")
+	errUnknownActionBlocked  = errors.New("UI action outcome is unknown; this Operation cannot send further writes to this server")
+	errUnknownActionOutcome  = errors.New("UI tool outcome is unknown")
+)
+
+type classifiedUIError struct {
+	err      error
+	sentinel error
+}
+
+func (e classifiedUIError) Error() string   { return e.err.Error() }
+func (e classifiedUIError) Unwrap() []error { return []error{e.err, e.sentinel} }
+
+var uiErrorCodePattern = regexp.MustCompile(`\b(?:COMPUTER|BROWSER|UI)_[A-Z0-9_]+\b`)
+
+func extractUIErrorCode(message string) string {
+	return uiErrorCodePattern.FindString(message)
+}
+
+func isUnknownActionError(err error) bool {
+	return errors.Is(err, mcpproxy.ErrCleanupUnconfirmed) ||
+		errors.Is(err, uiruntime.ErrCleanupUnconfirmed) ||
+		errors.Is(err, errOutcomeUnknown) ||
+		errors.Is(err, errUnknownActionBlocked) ||
+		errors.Is(err, errUnknownActionOutcome)
+}
+
+// classifyUIEscalation maps a UI execution error and/or structured UPPER_SNAKE
+// error code to one of four deterministic recovery actions for local models:
+// "retry", "use_different_tool", "ask_user", or "stop".
+func classifyUIEscalation(err error, code string) string {
+	code = strings.TrimSpace(code)
+	if code == "" && err != nil {
+		code = extractUIErrorCode(err.Error())
+	}
+	if isUnknownActionError(err) {
+		return "stop"
+	}
+	if code != "" {
+		switch {
+		case code == "UI_LOOP_GUARD",
+			code == "COMPUTER_POLICY_DENIED",
+			code == "COMPUTER_INPUT_BUDGET",
+			code == "COMPUTER_SITE_COOLDOWN",
+			code == "COMPUTER_ACTION_UNKNOWN":
+			return "stop"
+		case strings.HasPrefix(code, "COMPUTER_PERMISSION_"),
+			code == "COMPUTER_DESKTOP_LOCKED",
+			code == "COMPUTER_SESSION_NONINTERACTIVE",
+			code == "COMPUTER_USER_TOOK_OVER",
+			code == "BROWSER_CONNECTION_REQUIRED",
+			code == "BROWSER_CONNECTION_INVALID",
+			code == "BROWSER_TOKEN_REJECTED",
+			code == "BROWSER_FILE_ACCESS_DISABLED",
+			code == "BROWSER_CONNECTION_FAILED",
+			code == "BROWSER_CONNECTION_TIMEOUT":
+			return "ask_user"
+		case code == "COMPUTER_BOT_WALL",
+			code == "COMPUTER_SITE_BLOCKED",
+			code == "COMPUTER_UNAVAILABLE",
+			code == "COMPUTER_BROWSER_UNAVAILABLE",
+			code == "COMPUTER_BROWSER_REFUSED",
+			code == "COMPUTER_KEYS_REFUSED",
+			code == "COMPUTER_HOME_PAGE_ONLY",
+			code == "BROWSER_UNAVAILABLE",
+			code == "BROWSER_CONNECTION_UNSUPPORTED":
+			return "use_different_tool"
+		case code == "COMPUTER_STALE_SNAPSHOT",
+			code == "COMPUTER_BUSY",
+			code == "BROWSER_BUSY",
+			code == "COMPUTER_INPUT_NOT_SENT",
+			code == "COMPUTER_INPUT_PARTIAL",
+			code == "COMPUTER_TARGET_REQUIRED",
+			code == "COMPUTER_TARGET_NOT_FOUND",
+			code == "COMPUTER_TARGET_AMBIGUOUS",
+			code == "COMPUTER_TARGET_UNREADABLE",
+			code == "COMPUTER_WINDOW_NOT_FOUND",
+			code == "COMPUTER_WINDOW_AMBIGUOUS",
+			code == "COMPUTER_WINDOW_OFF_SPACE",
+			code == "COMPUTER_VIEW_UNAVAILABLE",
+			code == "COMPUTER_TAB_CHANGED":
+			return "retry"
+		}
+	}
+	switch {
+	case errors.Is(err, errUIModalityUnsupported):
+		return "use_different_tool"
+	case errors.Is(err, errUIReviewDenied):
+		return "ask_user"
+	case errors.Is(err, context.DeadlineExceeded),
+		errors.Is(err, errViewportExpired):
+		return "retry"
+	default:
+		return "retry"
+	}
 }
 
 func hashNormalizedCode(code string) string {
@@ -388,9 +516,20 @@ func normalizeUIErrorSignature(message string) string {
 }
 
 func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output json.RawMessage, err error) {
+	structuredCode := ""
 	defer func() {
 		if err != nil {
 			u.driverFailed = true
+			u.lastDriverErr = err
+			if code := extractUIErrorCode(err.Error()); code != "" {
+				u.lastDriverCode = code
+			} else if structuredCode != "" {
+				u.lastDriverCode = structuredCode
+			} else if isUnknownActionError(err) {
+				u.lastDriverCode = "COMPUTER_ACTION_UNKNOWN"
+			} else {
+				u.lastDriverCode = ""
+			}
 		}
 	}()
 	u.syncImageGeneration(call.Generation, false)
@@ -402,7 +541,7 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 	}
 	endpoint, ok := u.endpoints[call.Namespace]
 	if !ok {
-		return nil, errors.New("UI namespace is unavailable; call ui.help()")
+		return nil, errUIModalityUnsupported
 	}
 	methods, err := u.catalog(ctx, endpoint)
 	if err != nil {
@@ -434,7 +573,7 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 		if call.Method == "mouse_click_xy" && !bound {
 			if u.viewportObservation == "" || !u.viewportDelivered {
 				u.receipts = append(u.receipts, uiDispatchReceipt{Server: endpoint.Name, Method: name, Status: "not_dispatched"})
-				return nil, errors.New("browser viewport observation expired; observe again")
+				return nil, errViewportExpired
 			}
 			object["expectedObservation"], _ = json.Marshal(u.viewportObservation)
 			if encodedArgs, marshalErr := json.Marshal(object); marshalErr == nil {
@@ -444,7 +583,7 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 			var expected string
 			if u.viewportObservation == "" || json.Unmarshal(token, &expected) != nil || expected != u.viewportObservation || (call.Method == "mouse_click_xy" && !u.viewportDelivered) {
 				u.receipts = append(u.receipts, uiDispatchReceipt{Server: endpoint.Name, Method: name, Status: "not_dispatched"})
-				return nil, errors.New("browser viewport observation expired; observe again")
+				return nil, errViewportExpired
 			}
 		}
 		u.browserDispatched = true
@@ -453,7 +592,7 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 	fullName := "mcp__" + endpoint.Name + "__" + name
 	write := !permission.ReadOnlyLocalTool(fullName, string(call.Arguments))
 	if write && u.blocked[endpoint.Name] {
-		return nil, errors.New("UI action outcome is unknown; this Operation cannot send further writes to this server")
+		return nil, errUnknownActionBlocked
 	}
 	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= 2*toolResponseMargin {
 		return nil, errors.New("UI action was not dispatched: insufficient response budget")
@@ -465,6 +604,9 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 	err = u.set.ReviewTool(wait, endpoint.Name, name, call.Arguments)
 	stop()
 	if err != nil {
+		if ctx.Err() == nil && extractUIErrorCode(err.Error()) == "" {
+			return nil, classifiedUIError{err: err, sentinel: errUIReviewDenied}
+		}
 		return nil, err
 	}
 	if err = schedulingError(ctx); err != nil {
@@ -481,7 +623,7 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 			return nil, err
 		}
 		u.markUnknown(index, write)
-		return nil, fmt.Errorf("UI tool outcome is unknown; do not replay: %w", err)
+		return nil, classifiedUIError{err: fmt.Errorf("UI tool outcome is unknown; do not replay: %w", err), sentinel: errUnknownActionOutcome}
 	}
 	var envelope struct {
 		IsError bool `json:"isError"`
@@ -493,16 +635,17 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 	}
 	if json.Unmarshal(result, &envelope) != nil || envelope.Content == nil {
 		u.markUnknown(index, write)
-		return nil, errors.New("UI tool returned an invalid result; outcome unknown")
+		return nil, classifiedUIError{err: errors.New("UI tool returned an invalid result; outcome unknown"), sentinel: errUnknownActionOutcome}
 	}
 	var structured struct {
 		Outcome string `json:"outcome"`
+		Code    string `json:"code"`
 	}
 	_ = json.Unmarshal(envelope.Structured, &structured)
 	coordinate := name == "browser_mouse_click_xy"
 	if structured.Outcome == "unknown" || (coordinate && structured.Outcome != "confirmed" && structured.Outcome != "not_dispatched") {
 		u.markUnknown(index, write)
-		return nil, errors.New("UI tool outcome is unknown; inspect the current state")
+		return nil, classifiedUIError{err: errors.New("UI tool outcome is unknown; inspect the current state"), sentinel: errUnknownActionOutcome}
 	}
 	if coordinate && structured.Outcome == "confirmed" && envelope.IsError {
 		// The driver finished input before the post-action observation failed.
@@ -522,6 +665,9 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 		text := message.String()
 		if len(text) > 4000 {
 			text = text[:4000]
+		}
+		if code := extractUIErrorCode(structured.Code); code != "" {
+			structuredCode = code
 		}
 		return nil, fmt.Errorf("UI tool failed: %s", text)
 	}

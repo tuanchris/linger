@@ -1150,6 +1150,9 @@ func (c *cuaSession) finishInput(ctx context.Context, name string, arguments map
 		c.op.reads.observe(result)
 		c.readAgentChromeWindow(arguments["pid"], arguments["window_id"])
 	}
+	if err == nil && name == "get_window_state" && !failed(result) {
+		result = compactDiffResult(result)
+	}
 	if err == nil && inputTools[name] && ctx.Value(cuaInternalInput{}) == nil && (runtime.GOOS != "darwin" || namedWindow) {
 		result = c.withWindowState(ctx, name, arguments, result, visual)
 	}
@@ -1525,6 +1528,9 @@ func (c *cuaSession) withWindowState(ctx context.Context, toolName string, argum
 					wasReindexed = true
 				} else {
 					added = delta.content
+					if delta.sinceStatus == "diff" {
+						added = compactDiffContent(added)
+					}
 					wasUnchanged = delta.sinceStatus == "no_change"
 				}
 			}

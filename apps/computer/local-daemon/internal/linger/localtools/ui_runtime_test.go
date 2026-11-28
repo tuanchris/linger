@@ -922,3 +922,127 @@ func TestHashNormalizedCodePreservesInternalWhitespace(t *testing.T) {
 		t.Fatalf("leading/trailing whitespace should trim identically: %s vs %s", b, c)
 	}
 }
+
+func TestClassifyUIEscalationMatrix(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		code string
+		want string
+	}{
+		{"js script error", errors.New("UI script failed: TypeError: null.x"), "", "retry"},
+		{"stale snapshot code", nil, "COMPUTER_STALE_SNAPSHOT", "retry"},
+		{"stale snapshot in error", errors.New("UI tool failed: COMPUTER_STALE_SNAPSHOT: reread"), "", "retry"},
+		{"deadline exceeded", context.DeadlineExceeded, "", "retry"},
+		{"viewport expired", errViewportExpired, "", "retry"},
+		{"bot wall", nil, "COMPUTER_BOT_WALL", "use_different_tool"},
+		{"site blocked", nil, "COMPUTER_SITE_BLOCKED", "use_different_tool"},
+		{"desktop unavailable", nil, "COMPUTER_UNAVAILABLE", "use_different_tool"},
+		{"unsupported modality", errUIModalityUnsupported, "", "use_different_tool"},
+		{"permission required", nil, "COMPUTER_PERMISSION_REQUIRED", "ask_user"},
+		{"permission timeout", nil, "COMPUTER_PERMISSION_TIMEOUT", "ask_user"},
+		{"desktop locked", nil, "COMPUTER_DESKTOP_LOCKED", "ask_user"},
+		{"browser connection required", nil, "BROWSER_CONNECTION_REQUIRED", "ask_user"},
+		{"review denied", errUIReviewDenied, "", "ask_user"},
+		{"policy denied", nil, "COMPUTER_POLICY_DENIED", "stop"},
+		{"input budget exhausted", nil, "COMPUTER_INPUT_BUDGET", "stop"},
+		{"site cooldown", nil, "COMPUTER_SITE_COOLDOWN", "stop"},
+		{"action unknown code", nil, "COMPUTER_ACTION_UNKNOWN", "stop"},
+		{"cleanup unconfirmed proxy", mcpproxy.ErrCleanupUnconfirmed, "", "stop"},
+		{"cleanup unconfirmed runtime", uiruntime.ErrCleanupUnconfirmed, "", "stop"},
+		{"outcome unknown sentinel", errOutcomeUnknown, "", "stop"},
+		{"loop guard halt", nil, "UI_LOOP_GUARD", "stop"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := classifyUIEscalation(tc.err, tc.code); got != tc.want {
+				t.Fatalf("classifyUIEscalation(%v, %q) = %q, want %q", tc.err, tc.code, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestUnifiedUIErrorEnvelopeIncludesEscalationAndCode(t *testing.T) {
+	var mode atomic.Value
+	mode.Store("ok")
+	f := newUIRuntimeFixture(t, false, func(_ context.Context, _ string, _ json.RawMessage) (json.RawMessage, error) {
+		switch mode.Load().(string) {
+		case "stale":
+			return json.RawMessage(`{"isError":true,"content":[{"type":"text","text":"COMPUTER_STALE_SNAPSHOT: read the window again"}]}`), nil
+		case "bot_wall":
+			return json.RawMessage(`{"isError":true,"content":[{"type":"text","text":"COMPUTER_BOT_WALL: cloudflare challenge"}]}`), nil
+		case "permission":
+			return json.RawMessage(`{"isError":true,"content":[{"type":"text","text":"COMPUTER_PERMISSION_REQUIRED: grant accessibility"}]}`), nil
+		case "locked":
+			return json.RawMessage(`{"isError":true,"content":[{"type":"text","text":"COMPUTER_DESKTOP_LOCKED: screen is locked"}]}`), nil
+		case "policy":
+			return json.RawMessage(`{"isError":true,"content":[{"type":"text","text":"COMPUTER_POLICY_DENIED: forbidden target"}]}`), nil
+		case "budget":
+			return json.RawMessage(`{"isError":true,"content":[{"type":"text","text":"COMPUTER_INPUT_BUDGET: daily cap reached"}]}`), nil
+		case "cooldown":
+			return json.RawMessage(`{"isError":true,"content":[{"type":"text","text":"COMPUTER_SITE_COOLDOWN: rate limited"}]}`), nil
+		case "unknown":
+			return nil, errOutcomeUnknown
+		default:
+			return uiTextResult("ok"), nil
+		}
+	})
+	clear, err := f.set.RegisterToolReviewer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear()
+
+	parseEnvelope := func(raw json.RawMessage) (escalation, code string, isErr bool) {
+		t.Helper()
+		var reply struct {
+			IsError    bool `json:"isError"`
+			Structured struct {
+				Escalation string `json:"escalation"`
+				ErrorCode  string `json:"error_code"`
+			} `json:"structuredContent"`
+		}
+		if err := json.Unmarshal(raw, &reply); err != nil {
+			t.Fatalf("unmarshal %s: %v", raw, err)
+		}
+		return reply.Structured.Escalation, reply.Structured.ErrorCode, reply.IsError
+	}
+
+	checks := []struct {
+		name     string
+		mode     string
+		script   string
+		wantEsc  string
+		wantCode string
+	}{
+		{"js throw", "ok", `null.missing()`, "retry", ""},
+		{"stale snapshot", "stale", `await ui.browser.snapshot({});`, "retry", "COMPUTER_STALE_SNAPSHOT"},
+		{"bot wall", "bot_wall", `await ui.browser.snapshot({});`, "use_different_tool", "COMPUTER_BOT_WALL"},
+		{"unsupported modality", "ok", `await ui.computer.list_windows({});`, "use_different_tool", ""},
+		{"permission required", "permission", `await ui.browser.snapshot({});`, "ask_user", "COMPUTER_PERMISSION_REQUIRED"},
+		{"desktop locked", "locked", `await ui.browser.snapshot({});`, "ask_user", "COMPUTER_DESKTOP_LOCKED"},
+		{"policy denied", "policy", `await ui.browser.snapshot({});`, "stop", "COMPUTER_POLICY_DENIED"},
+		{"input budget", "budget", `await ui.browser.snapshot({});`, "stop", "COMPUTER_INPUT_BUDGET"},
+		{"site cooldown", "cooldown", `await ui.browser.snapshot({});`, "stop", "COMPUTER_SITE_COOLDOWN"},
+		{"unknown outcome", "unknown", `await ui.browser.click({});`, "stop", "COMPUTER_ACTION_UNKNOWN"},
+	}
+	for _, tc := range checks {
+		t.Run(tc.name, func(t *testing.T) {
+			mode.Store(tc.mode)
+			esc, code, isErr := parseEnvelope(f.execute(t, tc.script))
+			if !isErr || esc != tc.wantEsc || code != tc.wantCode {
+				t.Fatalf("got isErr=%v escalation=%q error_code=%q, want isErr=true escalation=%q error_code=%q", isErr, esc, code, tc.wantEsc, tc.wantCode)
+			}
+		})
+	}
+
+	// Loop guard halt carries escalation="stop" and error_code="UI_LOOP_GUARD".
+	mode.Store("ok")
+	const repeated = `const bad = {}; return bad.nope.x;`
+	_ = f.execute(t, repeated)
+	_ = f.execute(t, repeated)
+	esc, code, isErr := parseEnvelope(f.execute(t, repeated))
+	if !isErr || esc != "stop" || code != "UI_LOOP_GUARD" {
+		t.Fatalf("loop guard got isErr=%v escalation=%q error_code=%q, want stop/UI_LOOP_GUARD", isErr, esc, code)
+	}
+}

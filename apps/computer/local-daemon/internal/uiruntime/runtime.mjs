@@ -124,6 +124,41 @@ const bridgeBytecode = compiler.compile(`(() => {
     }
   });
   const formatCandidates = items => items.length ? ' Available controls: ' + items.slice(0, 15).join(', ') + (items.length > 15 ? ' (+' + (items.length - 15) + ' more)' : '') : '';
+  const tokenizeLabel = value => {
+    if (typeof value !== 'string' || !value) return [];
+    return value.toLowerCase().split(/[\\s"':;,./\\\\|()\\[\\]{}<>!?@#$%^&*+=~\\x60-]+/).filter(Boolean);
+  };
+  const rankCandidates = (items, targetRole, targetName) => {
+    if (!items.length) return items;
+    const seen = new Set();
+    const unique = [];
+    for (const item of items) {
+      if (!seen.has(item)) { seen.add(item); unique.push(item); }
+    }
+    const query = typeof targetName === 'string' ? targetName.trim().toLowerCase() : '';
+    const queryTokens = Array.from(new Set(tokenizeLabel(query)));
+    if (!queryTokens.length && !targetRole) return unique;
+    const scored = unique.map((item, idx) => {
+      const space = item.indexOf(' ');
+      const candRole = space >= 0 ? item.slice(0, space) : item;
+      const candLabel = (space >= 0 ? item.slice(space + 1) : '').toLowerCase();
+      const candTokens = tokenizeLabel(candLabel);
+      let overlap = 0;
+      if (queryTokens.length) {
+        const tokenSet = new Set(candTokens);
+        for (const tok of queryTokens) {
+          if (tokenSet.has(tok)) overlap += 3;
+          else if (candTokens.some(c => c.includes(tok) || tok.includes(c))) overlap += 1;
+        }
+        if (query && candLabel.includes(query)) overlap += 4;
+      }
+      let score = overlap * 10;
+      if (targetRole && candRole === targetRole) score += overlap > 0 ? 5 : 1;
+      return { item, score, idx };
+    });
+    scored.sort((a, b) => b.score - a.score || a.idx - b.idx);
+    return scored.map(entry => entry.item);
+  };
   const isDirectPageRef = value => typeof value === 'string' && /^e\\d+$/.test(value);
   const isNumericIndex = value => (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) || (typeof value === 'string' && /^\\d+$/.test(value));
   const extractSnapshotLines = text => {
@@ -143,6 +178,7 @@ const bridgeBytecode = compiler.compile(`(() => {
     }
     return out;
   };
+  const countSnapshotElementLines = text => extractSnapshotLines(text).filter(line => line.trim().length > 0).length;
   const parseWindowView = (cacheKey, result, text) => {
     const sc = result && typeof result.structuredContent === 'object' && result.structuredContent ? result.structuredContent : null;
     const stamp = /^.*?\\bsnapshot_id=(s[0-9a-f]+)\\b/.exec(text);
@@ -165,6 +201,16 @@ const bridgeBytecode = compiler.compile(`(() => {
     } else {
       rows = (isDiff && !reindexed && baselineMatches) ? new Map(prev.rows) : new Map();
       for (const line of text.split('\\n')) {
+        if (isDiff) {
+          const removedRange = /^\\s*-\\s+\\[(\\d+)\\.\\.(\\d+)\\](?:\\s|$)/.exec(line);
+          if (removedRange) {
+            const start = Number(removedRange[1]), end = Number(removedRange[2]);
+            if (Number.isSafeInteger(start) && Number.isSafeInteger(end) && end >= start && end - start <= 100000) {
+              for (let id = start; id <= end; id++) rows.delete(String(id));
+            }
+            continue;
+          }
+        }
         const match = /^\\s*(?:([-+~])\\s+)?\\[(\\d+)\\]\\s+([^\\s"]+)(?:\\s+("(?:[^"\\\\]|\\\\.)*"))?(?=\\s|$)/.exec(line);
         if (!match) continue;
         if (isDiff && match[1] === '-') {
@@ -195,10 +241,13 @@ const bridgeBytecode = compiler.compile(`(() => {
     const candidates = [];
     const wanted = stringify(name);
     for (const [id, entry] of rows.entries()) {
-      if (candidates.length < 20 && entry.quotedName) candidates.push(entry.role + ' ' + entry.quotedName);
+      if (candidates.length < 500 && entry.quotedName) candidates.push(entry.role + ' ' + entry.quotedName);
       if (entry.role === targetOrRole && entry.quotedName === wanted) matched.push(id);
     }
-    if (matched.length !== 1) throw new Error((matched.length > 1 ? 'Several controls match ' : 'No control matches ') + targetOrRole + ' ' + wanted + '; copy the role and the quoted name exactly from v.text.' + formatCandidates(candidates));
+    if (matched.length !== 1) {
+      const ranked = rankCandidates(candidates, targetOrRole, name);
+      throw new Error((matched.length > 1 ? 'Several controls match ' : 'No control matches ') + targetOrRole + ' ' + wanted + '; copy the role and the quoted name exactly from v.text.' + formatCandidates(ranked));
+    }
     return snapshotId + ':' + matched[0];
   };
   const makeUI = owner => {
@@ -272,6 +321,7 @@ const bridgeBytecode = compiler.compile(`(() => {
         return Object.freeze({...result, ...next});
       };
       return Object.freeze({
+        ...(snapshot._meta?.bot_wall ? { _meta: snapshot._meta } : {}),
         text: snapshotText,
         observe: read,
         capture,
@@ -332,20 +382,21 @@ const bridgeBytecode = compiler.compile(`(() => {
       const refs = [];
       const candidates = [];
       const pointerGenericMatches = [];
+      const snapshotText = this.text(snapshot);
       const hasInlineGenericMeta = Array.isArray(snapshot._meta?.inlineGenericRows);
       if (hasInlineGenericMeta && typeof name === 'string' && name.length) {
         for (const row of snapshot._meta.inlineGenericRows) {
           const match = /^- generic (?:\\[[^\\]]+\\] )*?\\[ref=([a-zA-Z0-9_-]+)\\] \\[cursor=pointer\\]: (.+)$/.exec(row);
           if (!match) continue;
           const label = match[2];
-          if (candidates.length < 20) candidates.push('generic ' + (label.startsWith('"') ? label : stringify(label)));
+          if (candidates.length < 500) candidates.push('generic ' + (label.startsWith('"') ? label : stringify(label)));
           if (label.startsWith('"') ? label === stringify(name) : label === name) {
             pointerGenericMatches.push(match[1]);
             if (role === 'generic') refs.push(match[1]);
           }
         }
       }
-      for (const line of extractSnapshotLines(this.text(snapshot))) {
+      for (const line of extractSnapshotLines(snapshotText)) {
         let row = line.trimStart();
         // Playwright quotes an entire YAML key when a name contains e.g. ": " or " #".
         if (row.startsWith("- '")) {
@@ -353,7 +404,7 @@ const bridgeBytecode = compiler.compile(`(() => {
           if (!quoted) continue;
           row = '- ' + quoted[1].replace(/''/g, "'") + row.slice(quoted[0].length);
         }
-        if (candidates.length < 20) {
+        if (candidates.length < 500) {
           const cand = /^- ([^\\s"]+) ("(?:[^"\\\\]|\\\\.)*") (?:\\[[^\\]\\n]*\\] )*\\[ref=[a-zA-Z0-9_-]+\\]/.exec(row);
           if (cand) candidates.push(cand[1] + ' ' + cand[2]);
         }
@@ -370,7 +421,7 @@ const bridgeBytecode = compiler.compile(`(() => {
           if (inline) {
             const inlineRole = inline[1], attrs = inline[2] + inline[4], inlineRef = inline[3], label = inline[5];
             const isPointerGeneric = inlineRole === 'generic' && attrs.includes('[cursor=pointer]');
-            if (!(isPointerGeneric && hasInlineGenericMeta) && candidates.length < 20) {
+            if (!(isPointerGeneric && hasInlineGenericMeta) && candidates.length < 500) {
               candidates.push(inlineRole + ' ' + (label.startsWith('"') ? label : stringify(label)));
             }
             const labelMatch = label.startsWith('"') ? label === stringify(name) : label === name;
@@ -384,7 +435,12 @@ const bridgeBytecode = compiler.compile(`(() => {
       if (refs.length === 0 && role === 'button' && pointerGenericMatches.length === 1) {
         return pointerGenericMatches[0];
       }
-      if (refs.length !== 1) throw new Error((refs.length ? 'Several controls match ' : 'No control matches ') + role + ' ' + stringify(name) + '; copy the role and the quoted name exactly from a line such as - button "Save" [ref=e4] in v.text.' + formatCandidates(candidates));
+      if (refs.length !== 1) {
+        const pageURL = extractPageURL(snapshotText) || lastPageURL;
+        const urlContext = pageURL ? ' (Page URL: ' + pageURL + ')' : '';
+        const ranked = rankCandidates(candidates, role, name);
+        throw new Error((refs.length ? 'Several controls match ' : 'No control matches ') + role + ' ' + stringify(name) + urlContext + '; copy the role and the quoted name exactly from a line such as - button "Save" [ref=e4] in v.text.' + formatCandidates(ranked));
+      }
       return refs[0];
     },
     clickAt(x, y, opts) {
@@ -411,6 +467,7 @@ const bridgeBytecode = compiler.compile(`(() => {
           const revision = revisions.browser;
           return buildPageView(await pending, revision, ui);
         };
+        let didNavigateHTTP = false;
         if (typeof url === 'string') {
           const target = url.trim();
           const forceReload = Boolean(opts && typeof opts === 'object' && opts.reload === true);
@@ -420,13 +477,21 @@ const bridgeBytecode = compiler.compile(`(() => {
             if (extractPageURL(current.text) === target) return current;
           }
           await b.navigate({url: target});
+          didNavigateHTTP = isHTTP;
           lastPageURL = isHTTP ? target : '';
         } else if (url !== undefined) {
           await b.navigate({url});
         }
         // Return the observed page itself: scripts read v.text right after
         // navigating, and every view can observe again.
-        return read();
+        let view = await read();
+        if (didNavigateHTTP && countSnapshotElementLines(view.text) === 0) {
+          try {
+            await b.wait_for({time: 0.15});
+          } catch {}
+          view = await read();
+        }
+        return view;
       })();
     },
     window(pid, window_id) {

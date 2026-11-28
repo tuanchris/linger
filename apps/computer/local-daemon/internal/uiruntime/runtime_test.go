@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -1007,5 +1008,136 @@ return {staleErr, fresh: v.text.includes("Fresh")};
 		calls[2] != `get_window_state:{"pid":42,"window_id":8}` ||
 		!strings.Contains(calls[3], `"element_token":"s06:5"`) {
 		t.Fatalf("expected full state re-read on baseline mismatch, got calls:\n%s", strings.Join(calls, "\n"))
+	}
+}
+
+func TestWindowDiffCacheUnderstandsRemovedIDRanges(t *testing.T) {
+	step := 0
+	r := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
+		step++
+		switch step {
+		case 1:
+			return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": "window_id=8 pid=42 snapshot_id=s01\n- [1] AXButton \"KeepStart\"\n- [12] AXStaticText \"R12\"\n- [13] AXStaticText \"R13\"\n- [14] AXStaticText \"R14\"\n- [15] AXButton \"KeepEnd\""}}})
+		case 2:
+			return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": "window_id=8 pid=42 snapshot_id=s02 since_status=diff\nsince s01: 0 added, 0 changed, 3 removed.\n- [12..14] (3 removed)"}}})
+		case 3:
+			if !strings.Contains(string(c.Arguments), `"element_token":"s02:15"`) {
+				return nil, errors.New("unexpected token: " + string(c.Arguments))
+			}
+			return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": "window_id=8 pid=42 snapshot_id=s03\n- [15] AXButton \"KeepEnd\""}}})
+		default:
+			return nil, errors.New("unexpected call")
+		}
+	}, Limits{})
+
+	res := execute(t, r, `
+let v = await ui.window(42, 8).observe();
+v = await v.click(1);
+let removed13 = "";
+try { await v.click(13); } catch (e) { removed13 = e.message; }
+v = await v.click("AXButton", "KeepEnd");
+return {removed13, ok: v.text.includes("KeepEnd")};
+`)
+	if !strings.Contains(string(res.Value), `"ok":true`) || !strings.Contains(string(res.Value), "No control with index [13]") {
+		t.Fatalf("unexpected range removal result: %s", res.Value)
+	}
+}
+
+func TestPageSPAHydrationGuardRetriesEmptyHTTPSnapshotOnce(t *testing.T) {
+	var calls []string
+	snapshots := 0
+	r := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
+		calls = append(calls, c.Method+":"+string(c.Arguments))
+		switch c.Method {
+		case "navigate", "wait_for":
+			return json.RawMessage(`{}`), nil
+		case "snapshot":
+			snapshots++
+			if snapshots == 1 {
+				return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": "### Page\n- Page URL: https://spa.example/app\n### Snapshot\n```yaml\n```"}}})
+			}
+			return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": "### Page\n- Page URL: https://spa.example/app\n### Snapshot\n```yaml\n- button \"Continue\" [ref=e1]\n```"}}})
+		default:
+			return nil, errors.New("unexpected call: " + c.Method)
+		}
+	}, Limits{})
+
+	res := execute(t, r, `const v = await ui.page("https://spa.example/app"); return v.text.includes("Continue");`)
+	if string(res.Value) != "true" {
+		t.Fatalf("expected hydrated snapshot, got %s", res.Value)
+	}
+	want := []string{
+		`navigate:{"url":"https://spa.example/app"}`,
+		`snapshot:{}`,
+		`wait_for:{"time":0.15}`,
+		`snapshot:{}`,
+	}
+	if strings.Join(calls, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("calls:\n%s\nwant:\n%s", strings.Join(calls, "\n"), strings.Join(want, "\n"))
+	}
+
+	// Local file:// navigation with empty snapshot does not trigger HTTP SPA hydration wait_for.
+	calls = nil
+	snapshots = 0
+	execute(t, r, `await ui.page("file:///tmp/blank.html");`)
+	if strings.Join(calls, ",") != `navigate:{"url":"file:///tmp/blank.html"},snapshot:{}` {
+		t.Fatalf("file:// navigate should not call wait_for, got %v", calls)
+	}
+}
+
+func TestCandidateRankingAndPageURLContextInRefAndWindowErrors(t *testing.T) {
+	var pageLines strings.Builder
+	pageLines.WriteString("### Page\n- Page URL: https://shop.example/checkout\n### Snapshot\n```yaml\n")
+	for i := 1; i <= 22; i++ {
+		fmt.Fprintf(&pageLines, "- button \"Item %d\" [ref=e%d]\n", i, i)
+	}
+	pageLines.WriteString("- button \"Submit Purchase Order\" [ref=e90]\n- button \"Cancel Order\" [ref=e91]\n```")
+
+	var winLines strings.Builder
+	winLines.WriteString("window_id=8 pid=42 snapshot_id=s10\n")
+	for i := 1; i <= 22; i++ {
+		fmt.Fprintf(&winLines, "- [%d] AXButton \"Noise %d\"\n", i, i)
+	}
+	winLines.WriteString("- [90] AXButton \"Export PDF Report\"\n- [91] AXButton \"Close Report\"")
+
+	pageText := pageLines.String()
+	winText := winLines.String()
+	r := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
+		switch c.Namespace + "." + c.Method {
+		case "browser.navigate":
+			return json.RawMessage(`{}`), nil
+		case "browser.snapshot":
+			return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": pageText}}})
+		case "computer.get_window_state":
+			return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": winText}}})
+		default:
+			return nil, errors.New("unexpected call")
+		}
+	}, Limits{})
+
+	res := execute(t, r, `
+const p = await ui.page("https://shop.example/checkout");
+let pageErr = "";
+try { await p.click("button", "Submit Order"); } catch (e) { pageErr = e.message; }
+const w = await ui.window(42, 8).observe();
+let winErr = "";
+try { await w.click("AXButton", "Export Report"); } catch (e) { winErr = e.message; }
+return {pageErr, winErr};
+`)
+	var got struct {
+		PageErr string `json:"pageErr"`
+		WinErr  string `json:"winErr"`
+	}
+	if err := json.Unmarshal(res.Value, &got); err != nil {
+		t.Fatalf("unmarshal %s: %v", res.Value, err)
+	}
+	if !strings.Contains(got.PageErr, "(Page URL: https://shop.example/checkout)") {
+		t.Fatalf("ui.ref error missing Page URL context: %s", got.PageErr)
+	}
+	if !strings.Contains(got.PageErr, `Available controls: button "Submit Purchase Order"`) {
+		t.Fatalf("ui.ref did not rank best token-overlap candidate first: %s", got.PageErr)
+	}
+	if !strings.Contains(got.WinErr, `Available controls: AXButton "Export PDF Report"`) {
+		t.Fatalf("resolveWindowTarget did not rank best token-overlap candidate first: %s", got.WinErr)
 	}
 }

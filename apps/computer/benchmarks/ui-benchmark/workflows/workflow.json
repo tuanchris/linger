@@ -1,6 +1,6 @@
 {
   "name": "three-os-cua-gate",
-  "description": "Concurrent 4-stage 3-OS CUA regression, re-verification, repository PR gate, and dual adversarial Code Review workflow.",
+  "description": "Concurrent 5-stage 3-OS Computer-Use & Browser-Use regression, Browser-Use Pipeline Gate, repository PR gate, and dual adversarial Code Review workflow.",
   "entry": "three_os_release_gate.py",
   "args": {
     "type": "object",

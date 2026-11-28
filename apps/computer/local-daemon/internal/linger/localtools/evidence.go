@@ -523,10 +523,11 @@ type windowRows struct {
 }
 
 var (
-	readHeader = regexp.MustCompile(`window_id=(\d+) pid=(\d+)`)
-	treeRow    = regexp.MustCompile(`(?m)^\s*- \[(\d+)\] (.*)$`)
-	diffRow    = regexp.MustCompile(`(?m)^([+~-]) \[(\d+)\] (.*)$`)
-	reindexed  = regexp.MustCompile(`(?m)^reindexed: (?:\[(\d+)-(\d+)\] -> \[(-?\d+)-(-?\d+)\]|.*)$`)
+	readHeader       = regexp.MustCompile(`window_id=(\d+) pid=(\d+)`)
+	treeRow          = regexp.MustCompile(`(?m)^\s*- \[(\d+)\] (.*)$`)
+	diffRow          = regexp.MustCompile(`(?m)^([+~-]) \[(\d+)\] (.*)$`)
+	diffRemovedRange = regexp.MustCompile(`(?m)^\s*- \[(\d+)\.\.(\d+)\](?:\s|$)`)
+	reindexed        = regexp.MustCompile(`(?m)^reindexed: (?:\[(\d+)-(\d+)\] -> \[(-?\d+)-(-?\d+)\]|.*)$`)
 )
 
 // observe records one get_window_state result: a full read replaces the
@@ -612,6 +613,15 @@ func applyDiff(previous map[int]string, text string) map[int]string {
 		shifts = append(shifts, shift{first, last, moved - first})
 	}
 	removed := map[int]bool{}
+	for _, match := range diffRemovedRange.FindAllStringSubmatch(text, -1) {
+		start, _ := strconv.Atoi(match[1])
+		end, _ := strconv.Atoi(match[2])
+		if end >= start && end-start <= maxRemovedRangeSpan {
+			for id := start; id <= end; id++ {
+				removed[id] = true
+			}
+		}
+	}
 	changes := diffRow.FindAllStringSubmatch(text, -1)
 	for _, match := range changes {
 		if match[1] == "-" {

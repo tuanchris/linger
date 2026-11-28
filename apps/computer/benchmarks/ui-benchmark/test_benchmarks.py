@@ -555,11 +555,36 @@ class RunnerAndWorkflowSafetyTest(unittest.TestCase):
     def test_release_gate_workflow_syntax_and_verdict_guards(self):
         src = (ROOT / "workflows" / "three_os_release_gate.py").read_text(encoding="utf-8")
         wf_json = (ROOT / "workflows" / "workflow.json").read_text(encoding="utf-8")
+        skill_md = (ROOT.parents[3] / ".agents" / "skills" / "three-os-cua-gate" / "SKILL.md").read_text(
+            encoding="utf-8"
+        )
+        parsed_wf = json.loads(wf_json)
+        self.assertEqual(parsed_wf["entry"], "three_os_release_gate.py")
+        self.assertIn("5-stage", parsed_wf["description"])
+        self.assertIn("Browser-Use", parsed_wf["description"])
         self.assertNotIn("WORKSPACES", src)
         self.assertIn("final_blockers", src)
         self.assertIn('cleanup_ok") is True', src)
+        self.assertIn('"browser_use_summary"', src)
+        self.assertIn("BROWSER_PIPELINE_SCHEMA", src)
+        for leg in (
+            "cold_warm_reuse",
+            "runtime_primitives",
+            "local_file_preview",
+            "viewport_capture",
+            "humanlike_antibot",
+            "cross_browser_extension",
+        ):
+            self.assertIn(f'"{leg}"', src)
+        self.assertIn("Browser-Use Pipeline Gate", src)
+        self.assertIn("| Browser-Use Pipeline |", src)
+        self.assertIn("| Browser-Use |", src)
+        self.assertIn("GO (All 5 stages passed)", src)
+        self.assertIn("5-stage", skill_md)
+        self.assertIn("Browser-Use Pipeline Gate", skill_md)
         self.assertNotIn("192.168.", src)
         self.assertNotIn("192.168.", wf_json)
+        self.assertNotIn("192.168.", skill_md)
 
 
 if __name__ == "__main__":

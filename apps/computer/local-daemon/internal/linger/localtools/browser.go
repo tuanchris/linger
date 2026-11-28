@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/mcpproxy"
+	"golang.org/x/net/publicsuffix"
 )
 
 // nativeDesktop reports a platform whose browser and desktop tools act on
@@ -175,6 +177,9 @@ func (op *operation) nativeBrowserCall(ctx context.Context, name string, args js
 	}
 	result, err := op.requestBrowser(ctx, name, args)
 	confirmed = !errors.Is(err, errOutcomeUnknown)
+	if err == nil && (name == "browser_navigate" || name == "browser_snapshot") {
+		result = annotateBotWall(result)
+	}
 	return result, err
 }
 
@@ -661,5 +666,206 @@ func inlineSnapshot(result json.RawMessage, workspace, output string) json.RawMe
 		})
 	}
 	encoded, _ := json.Marshal(reply)
+	return encoded
+}
+
+// botWallSignal identifies an anti-bot or challenge wall matched strictly by
+// structured URL host/path markers (never by natural-language page prose).
+type botWallSignal struct {
+	Detected         bool   `json:"detected"`
+	Family           string `json:"family"`
+	RecommendedRoute string `json:"recommended_route"`
+}
+
+var inlineHTTPURL = regexp.MustCompile(`https?://[^\s"'<>)\]]+`)
+
+// detectBotWall inspects pageURL (or the Page URL line in snapshotYAML) and
+// structured iframe URLs in snapshotYAML for deterministic anti-bot challenge
+// endpoints.
+func detectBotWall(pageURL string, snapshotYAML string) *botWallSignal {
+	observedURL := strings.TrimSpace(pageURL)
+	if observedURL == "" && snapshotYAML != "" {
+		if match := pageURLPattern.FindStringSubmatch(snapshotYAML); match != nil {
+			observedURL = strings.TrimSpace(match[1])
+		}
+	}
+	if family := classifyBotWallURL(observedURL); family != "" {
+		return &botWallSignal{
+			Detected:         true,
+			Family:           family,
+			RecommendedRoute: "humanlike_browse",
+		}
+	}
+	for _, iframeURL := range extractSnapshotIframeURLs(observedURL, snapshotYAML) {
+		if family := classifyBotWallURL(iframeURL); family != "" {
+			return &botWallSignal{
+				Detected:         true,
+				Family:           family,
+				RecommendedRoute: "humanlike_browse",
+			}
+		}
+	}
+	return nil
+}
+
+// pageURLPattern aliases evidence.go's Page URL extractor for readability.
+var pageURLPattern = pageURL
+
+func classifyBotWallURL(rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return ""
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return ""
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if (scheme != "http" && scheme != "https") || parsed.Host == "" {
+		return ""
+	}
+	host := strings.ToLower(parsed.Hostname())
+	path := strings.ToLower(parsed.Path)
+	switch {
+	case host == "challenges.cloudflare.com" || strings.HasSuffix(host, ".challenges.cloudflare.com") ||
+		path == "/cdn-cgi/challenge-platform" || strings.HasPrefix(path, "/cdn-cgi/challenge-platform/"):
+		return "cloudflare"
+	case isGoogleHost(host) && (path == "/sorry" || strings.HasPrefix(path, "/sorry/")):
+		return "google"
+	case host == "geo.captcha-delivery.com" || host == "captcha-delivery.com" || strings.HasSuffix(host, ".captcha-delivery.com"):
+		return "datadome"
+	case host == "captcha.px-cdn.net" || strings.HasSuffix(host, ".captcha.px-cdn.net") ||
+		path == "/px/captcha" || strings.HasPrefix(path, "/px/captcha/"):
+		return "perimeterx"
+	case path == "/_sec/cp_challenge" || strings.HasPrefix(path, "/_sec/cp_challenge/"):
+		return "akamai"
+	default:
+		return ""
+	}
+}
+
+func isGoogleHost(host string) bool {
+	if host == "" {
+		return false
+	}
+	etld1, err := publicsuffix.EffectiveTLDPlusOne(host)
+	if err != nil {
+		return false
+	}
+	return strings.HasPrefix(etld1, "google.")
+}
+
+func isSnapshotIframeLine(trimmed string) bool {
+	if strings.HasPrefix(trimmed, "- iframe") {
+		if len(trimmed) == len("- iframe") {
+			return true
+		}
+		next := trimmed[len("- iframe")]
+		return next == ' ' || next == '[' || next == '"' || next == '\'' || next == ':'
+	}
+	return strings.HasPrefix(trimmed, "- 'iframe ") || strings.HasPrefix(trimmed, "- 'iframe[")
+}
+
+// extractSnapshotIframeURLs collects structured URLs attached to iframe nodes
+// in a Playwright YAML snapshot without inspecting ordinary page hyperlinks.
+func extractSnapshotIframeURLs(baseURL, snapshotYAML string) []string {
+	if snapshotYAML == "" {
+		return nil
+	}
+	var base *url.URL
+	if baseURL != "" {
+		if parsed, err := url.Parse(baseURL); err == nil {
+			base = parsed
+		}
+	}
+	var urls []string
+	iframeIndent := -1
+	for _, line := range strings.Split(snapshotYAML, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		indent := len(line) - len(strings.TrimLeft(line, " "))
+		if iframeIndent >= 0 && indent <= iframeIndent {
+			iframeIndent = -1
+		}
+		if isSnapshotIframeLine(trimmed) {
+			iframeIndent = indent
+			urls = append(urls, inlineHTTPURL.FindAllString(trimmed, -1)...)
+			continue
+		}
+		if iframeIndent < 0 {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "- /url:") {
+			href := strings.TrimSpace(strings.TrimPrefix(trimmed, "- /url:"))
+			if strings.HasPrefix(href, `"`) {
+				href, _ = quotedPrefix(href)
+			} else if len(href) >= 2 && href[0] == '\'' && href[len(href)-1] == '\'' {
+				href = strings.ReplaceAll(href[1:len(href)-1], "''", "'")
+			}
+			if href != "" {
+				if base != nil {
+					if resolved, err := base.Parse(href); err == nil {
+						urls = append(urls, resolved.String())
+						continue
+					}
+				}
+				urls = append(urls, href)
+			}
+			continue
+		}
+		urls = append(urls, inlineHTTPURL.FindAllString(trimmed, -1)...)
+	}
+	return urls
+}
+
+// annotateBotWall attaches _meta.bot_wall and a structured recovery hint to
+// dedicated Agent Chrome navigate/snapshot results that hit a bot wall.
+func annotateBotWall(result json.RawMessage) json.RawMessage {
+	var reply map[string]any
+	if json.Unmarshal(result, &reply) != nil {
+		return result
+	}
+	if isErr, _ := reply["isError"].(bool); isErr {
+		return result
+	}
+	content, _ := reply["content"].([]any)
+	var combined strings.Builder
+	for _, item := range content {
+		part, _ := item.(map[string]any)
+		if part["type"] == "text" {
+			if text, ok := part["text"].(string); ok {
+				combined.WriteString(text)
+				combined.WriteByte('\n')
+			}
+		}
+	}
+	text := combined.String()
+	observedURL := ""
+	if match := pageURLPattern.FindStringSubmatch(text); match != nil {
+		observedURL = strings.TrimSpace(match[1])
+	}
+	signal := detectBotWall(observedURL, text)
+	if signal == nil {
+		return result
+	}
+	meta, _ := reply["_meta"].(map[string]any)
+	if meta == nil {
+		meta = map[string]any{}
+	}
+	meta["bot_wall"] = signal
+	reply["_meta"] = meta
+	var hint string
+	if observedURL != "" {
+		hint = fmt.Sprintf("COMPUTER_BOT_WALL: detected %s challenge on dedicated Agent Chrome (%s). Switch to humanlike-browse with ui.computer.launch_app({agent_browser: true, urls: [homeURL]}) or call ui.computer.report_blocker({kind: \"captcha\", url: %q}).", signal.Family, observedURL, observedURL)
+	} else {
+		hint = fmt.Sprintf("COMPUTER_BOT_WALL: detected %s challenge on dedicated Agent Chrome. Switch to humanlike-browse with ui.computer.launch_app({agent_browser: true, urls: [homeURL]}) or call ui.computer.report_blocker({kind: \"captcha\", url}).", signal.Family)
+	}
+	reply["content"] = append(content, map[string]any{"type": "text", "text": hint})
+	encoded, err := json.Marshal(reply)
+	if err != nil {
+		return result
+	}
 	return encoded
 }

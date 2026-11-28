@@ -240,3 +240,71 @@ func TestWindowBatchChecksEveryTokenBeforeSending(t *testing.T) {
 		t.Fatalf("expected refusal before the first step, got %v", err)
 	}
 }
+
+func TestCompactRemovedDiffLinesAndRangeRecord(t *testing.T) {
+	input := strings.Join([]string{
+		"window_id=8 pid=42 snapshot_id=s02 since_status=diff",
+		"since s01: 1 added, 1 changed, 7 removed.",
+		"- [1] AXStaticText \"Keep short 1\"",
+		"- [2] AXStaticText \"Keep short 2\"",
+		"~ [5] AXButton \"Save\"",
+		"- [12] AXStaticText \"Row 12\"",
+		"- [13] AXStaticText \"Row 13\"",
+		"- [14] AXStaticText \"Row 14\"",
+		"- [15] AXStaticText \"Row 15\"",
+		"- [20] AXStaticText \"Gap 20\"",
+		"+ [25] AXButton \"Done\"",
+	}, "\n")
+	want := strings.Join([]string{
+		"window_id=8 pid=42 snapshot_id=s02 since_status=diff",
+		"since s01: 1 added, 1 changed, 7 removed.",
+		"- [1] AXStaticText \"Keep short 1\"",
+		"- [2] AXStaticText \"Keep short 2\"",
+		"~ [5] AXButton \"Save\"",
+		"- [12..15] (4 removed)",
+		"- [20] AXStaticText \"Gap 20\"",
+		"+ [25] AXButton \"Done\"",
+	}, "\n")
+	got := compactRemovedDiffLines(input)
+	if got != want {
+		t.Fatalf("compactRemovedDiffLines:\ngot:\n%s\nwant:\n%s", got, want)
+	}
+	// Idempotent when applied twice.
+	if again := compactRemovedDiffLines(got); again != want {
+		t.Fatalf("compactRemovedDiffLines not idempotent:\n%s", again)
+	}
+
+	// compactDiffResult compacts diff replies but leaves full window trees untouched.
+	diffReply, _ := json.Marshal(map[string]any{
+		"content":           []map[string]string{{"type": "text", "text": input}},
+		"structuredContent": map[string]any{"since_status": "diff"},
+	})
+	if compacted := compactDiffResult(diffReply); !strings.Contains(string(compacted), "- [12..15] (4 removed)") {
+		t.Fatalf("compactDiffResult did not compact diff reply: %s", compacted)
+	}
+	fullTree := "window_id=8 pid=42 snapshot_id=s01\n- [1] AXButton \"A\"\n- [2] AXButton \"B\"\n- [3] AXButton \"C\""
+	fullReply, _ := json.Marshal(map[string]any{
+		"content":           []map[string]string{{"type": "text", "text": fullTree}},
+		"structuredContent": map[string]any{"snapshot_id": "s01"},
+	})
+	if untouched := compactDiffResult(fullReply); strings.Contains(string(untouched), "removed") {
+		t.Fatalf("compactDiffResult erroneously compacted a full tree: %s", untouched)
+	}
+
+	// Both snapshotRows.record and evidence.go applyDiff understand `- [12..14] (3 removed)`.
+	s := newSnapshotRows(new(atomic.Uint64))
+	baseTree := "- [11] AXButton \"Keep11\"\n- [12] AXStaticText \"R12\"\n- [13] AXStaticText \"R13\"\n- [14] AXStaticText \"R14\"\n- [15] AXButton \"Keep15\""
+	s.record(windowRead{Snapshot: "s00000001", PID: 7, Window: 9, Tree: baseTree})
+	s.record(windowRead{Snapshot: "s00000002", PID: 7, Window: 9, Since: "s00000001", Status: "diff", Diff: "- [12..14] (3 removed)"})
+	s.mu.Lock()
+	rows := s.reads["s00000002"].rows
+	s.mu.Unlock()
+	if len(rows) != 2 || rows["11"] == "" || rows["15"] == "" || rows["12"] != "" || rows["13"] != "" || rows["14"] != "" {
+		t.Fatalf("snapshotRows.record range deletion failed: %v", rows)
+	}
+
+	evRows := applyDiff(map[int]string{11: "A", 12: "B", 13: "C", 14: "D", 15: "E"}, "- [12..14] (3 removed)")
+	if len(evRows) != 2 || evRows[11] != "A" || evRows[15] != "E" {
+		t.Fatalf("applyDiff range deletion failed: %v", evRows)
+	}
+}
