@@ -15,13 +15,13 @@ func uiExecDescription(targetOS string) string {
 	case "linux":
 		desktopLine = "Linux desktop: call await ui.computer.get_window_state({}) to read the active window as numbered controls, then act with click_element(n), set_value(n, value), or run_actions; use ui.emit(await ui.computer.screenshot({})) for screenshot pixels."
 	case "windows":
-		desktopLine = "Windows desktop: discover and read a named window in one call: const r=await ui.computer.list_windows({app:appName}); const w=r.structuredContent.windows.find(x=>x.title===windowTitle); let v=await ui.window(w.pid,w.window_id).observe(); act with v=await v.click(role,name) or v.type(role,name,text) copying exact role/name from v.text. All input stays in the background."
+		desktopLine = "Windows desktop: discover and read a named window in one call: const r=await ui.computer.list_windows({}); const w=r.structuredContent.windows.find(x=>x.title===windowTitle||x.title.includes(windowTitle)); let v=await ui.window(w.pid,w.window_id).observe(); act with v=await v.click(role,name) or v.type(role,name,text) copying exact role/name from v.text. All input stays in the background."
 	default:
-		desktopLine = "macOS desktop: discover and read a named window in one call: const r=await ui.computer.list_windows({app:appName}); const w=r.structuredContent.windows.find(x=>x.title===windowTitle); let v=await ui.window(w.pid,w.window_id).observe(); act with v=await v.click(role,name) copying exact role/name from v.text."
+		desktopLine = "macOS desktop: discover and read a named window in one call: const r=await ui.computer.list_windows({}); const w=r.structuredContent.windows.find(x=>x.title===windowTitle||x.title.includes(windowTitle)); let v=await ui.window(w.pid,w.window_id).observe(); act with v=await v.click(role,name) copying exact role/name from v.text."
 	}
 	return "Execute one async JavaScript body for the longest deterministic UI sequence supported by current evidence, then return the verified outcome. " +
 		"Only plain data on global state persists across calls (never view objects); an uncaught error resets state, so catch expected failures. " +
-		"Browser: let v=await ui.page(url) opens or reads a page; act with v.click(role,name), v.type(role,name,text), v.select(role,name,[value]), v.fill([{type,name,value},...]), or v.click('generic', exactVisibleText) for [cursor=pointer] rows. " +
+		"Browser: let v=await ui.page(url) opens url (reusing the open page if already at url; call ui.page() with no args to read the current page without navigating); act with v.click(role,name), v.type(role,name,text), v.select(role,name,[value]), v.fill([{type,name,value},...]), or v.click('generic', exactVisibleText) for [cursor=pointer] rows. " +
 		"For visual grids/canvases, capture a viewport frame (const f=await v.capture(); state.viewport=f._meta.viewportObservation; return f) then click in the next call via ui.page({viewportObservation:state.viewport}).clickAt(x,y,{visual:'always'}). " +
 		desktopLine + " " +
 		"The first ui_exec call returns the full OS-specific playbook in ui_guide; call ui.help('guide') after context compaction, or ui.help('computer'), ui.help('browser'), or ui.help() for method schemas. Never replay an unknown write."
@@ -45,7 +45,7 @@ Core ui_exec workflow:
 	if hasBrowser {
 		sections = append(sections, strings.TrimSpace(`
 Browser surface (ui.page / ui.browser):
-- Open or read the active page with let v = await ui.page(url) or let v = await ui.page(). Read v.text and chain v = await v.click(role, name), v.type(role, name, text), v.select(role, name, [value]), v.fill([{type, name, value}, ...]), or v.screenshot().
+- Open a URL with let v = await ui.page(url), or read the already-open page without navigating using let v = await ui.page(). Calling ui.page(url) when already at url reuses the live page instead of reloading (pass {reload: true} only when a hard reload is intentionally required). Read v.text and chain v = await v.click(role, name), v.type(role, name, text), v.select(role, name, [value]), v.fill([{type, name, value}, ...]), or v.screenshot().
 - Workspace HTML files open directly via ui.page('file:///...'); never start an ad-hoc HTTP server just to preview local workspace HTML.
 - For interactive generic [ref=...] [cursor=pointer]: text rows, call v.click('generic', exactVisibleText) when the label is unique.
 - For pixel-targeted grids or canvases, first capture a viewport screenshot: const f = await v.capture(); state.viewport = f._meta.viewportObservation; return f. Only a CSS viewport image delivered in a successful reply authorizes one coordinate click. In the next call, use const v = await ui.page({viewportObservation: state.viewport}); return await v.clickAt(x, y, {visual: 'always'}). If the viewport changed, capture again; if post-click readback fails, keep the confirmed click receipt and observe without replaying the click.
@@ -56,10 +56,10 @@ Browser surface (ui.page / ui.browser):
 		case "windows":
 			sections = append(sections, strings.TrimSpace(`
 Windows desktop surface (ui.window / ui.computer, background-only):
-- Discover and read a target window in one call: const r = await ui.computer.list_windows({app}); const matches = r.structuredContent.windows.filter(w => w.title === windowTitle); if (matches.length !== 1) return r.structuredContent.windows; let v = await ui.window(matches[0].pid, matches[0].window_id).observe().
+- Discover and read a target window in one call: call ui.computer.list_windows({}) without an app filter when the process name may differ from the window title (such as PowerShell, WinForms, or Electron apps), and match by w.title === windowTitle (or case-insensitive substring); if list_windows({app}) returns empty, immediately fall back to list_windows({}). Then run let v = await ui.window(match.pid, match.window_id).observe().
 - Copy the exact UIA role and name shown in v.text (e.g. Button, Edit, Document). Every named window action returns the updated full window tree.
 - Background-only invariant: every input targets one window by pid and window_id in the background without stealing focus or moving the user's pointer. Never retry refused calls with foreground delivery or desktop scope.
-- Owned modals and dialogs on Windows often open as a separate top-level HWND; if an expected dialog or popup does not appear inside the owner window's tree, call ui.computer.list_windows({app}) to locate the new window_id.
+- Owned modals and dialogs on Windows often open as a separate top-level HWND; if an expected dialog or popup does not appear inside the owner window's tree, call ui.computer.list_windows({}) to locate the new window_id.
 - If a minimized window is restored behind the user's foreground app, or if transient occlusion (such as StartMenuExperienceHost) interrupts a read, re-read the target window once before sending the next input.
 - Visual click readback (visual: 'always' | 'if_changed') returns visual_status: 'unavailable' on Windows because the driver cannot verify unoccluded pixels; keep the click receipt and observe without replaying. Use get_window_state({pid, window_id, include_screenshot: true}) when a visual check is explicitly needed.
 - Scrolling: on classic panes pass the scrollable pane's element_token to ui.computer.scroll; in background Chrome/Edge/Electron windows prefer get_window_state({pid, window_id, query}), scrollable container tokens, PageDown when accepted, or page pagination links.
@@ -76,10 +76,11 @@ Linux desktop surface (ui.computer, X11/AT-SPI):
 		default:
 			sections = append(sections, strings.TrimSpace(`
 macOS desktop surface (ui.window / ui.computer):
-- Discover and read a target window in one call: const r = await ui.computer.list_windows({app}); const matches = r.structuredContent.windows.filter(w => w.title === windowTitle); if (matches.length !== 1) return r.structuredContent.windows; let v = await ui.window(matches[0].pid, matches[0].window_id).observe().
+- Discover and read a target window in one call: call ui.computer.list_windows({}) (or fall back to list_windows({}) if list_windows({app}) returns empty), match by w.title === windowTitle (or substring), then run let v = await ui.window(match.pid, match.window_id).observe().
 - Copy the exact AX role and name shown in v.text (e.g. AXButton, AXTextField). Each named action returns the next observation.
 - For same-window pixel verification after a named click, use v.click(role, name, {visual: 'always'}) or {visual: 'if_changed'} (which omits unchanged frames compared to the last frame delivered to the model). If visual_status is unavailable, keep the click receipt and observe without replaying.
-- For Save/Open modal sheets, read the app's focused window with max_depth: 3; enter folder paths via cmd+shift+g rather than typing slashes into the file name field.
+- For Save/Open modal sheets, read the app's focused window with max_depth: 3 and batch the save flow in one script: hotkey({pid, keys:['cmd','shift','g']}), type_text({pid, text: folderPath}), press_key({pid, key:'return'}), then set the file name (never type slashes into the file name field) and press return or click Save.
+- For AXSlider controls (such as Preview's Adjust Color sliders), use ui.computer.click({pid, window_id, element_token, action: 'increment'}) or 'decrement' when listed in actions, focus the slider and press 'right'/'left' arrow keys, or read screenshot pixels (include_screenshot: true) and drag with delivery_mode: 'foreground'.
 - For watched or signed-in sites, read the humanlike-browse skill and use ui.computer.launch_app({agent_browser: true, urls: [homeURL]}) + ui.computer.report_blocker({kind, url}); never send synthetic keys to the user's everyday Chrome (use setValue inside ui.computer.run_script).
 `))
 		}

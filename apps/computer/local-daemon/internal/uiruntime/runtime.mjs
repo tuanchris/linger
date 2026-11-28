@@ -94,6 +94,12 @@ const bridgeBytecode = compiler.compile(`(() => {
     catch { return 'UI script failed'; }
   };
   const revisions = {browser:0, computer:0};
+  let lastPageURL = '';
+  const extractPageURL = text => {
+    if (typeof text !== 'string' || !text) return '';
+    const match = /^- Page URL:\\s*(\\S+)/m.exec(text);
+    return match ? match[1].trim() : '';
+  };
   const call = (owner, namespace, method, args) => {
     if (owner !== epoch || !active || completed) return Promise.reject(new Error('UI execution is not active'));
     // Serialize before taking an ID: a thrown argument must not leave a gap
@@ -169,7 +175,7 @@ const bridgeBytecode = compiler.compile(`(() => {
       if (refs.length !== 1) throw new Error((refs.length ? 'Several controls match ' : 'No control matches ') + role + ' ' + stringify(name) + '; copy the role and the quoted name exactly from a line such as - button "Save" [ref=e4] in v.text.' + formatCandidates(candidates));
       return refs[0];
     },
-    async page(url) {
+    async page(url, opts) {
       const ui = this;
       const b = ui.browser;
       const read = async () => {
@@ -178,6 +184,9 @@ const bridgeBytecode = compiler.compile(`(() => {
         return view(await pending, revision);
       };
       const view = (snapshot, revision) => {
+        const snapshotText = ui.text(snapshot);
+        const observedURL = extractPageURL(snapshotText);
+        if (observedURL) lastPageURL = observedURL;
         const checkRevision = () => {
           if (revision !== revisions.browser) throw new Error('This page view is stale: a newer browser call (another ui.page() or ui.browser.*) replaced it; act on the latest view');
         };
@@ -224,7 +233,7 @@ const bridgeBytecode = compiler.compile(`(() => {
           return Object.freeze({...result, ...next});
         };
         return Object.freeze({
-          text: ui.text(snapshot),
+          text: snapshotText,
           observe: read,
           capture,
           clickAt,
@@ -249,7 +258,18 @@ const bridgeBytecode = compiler.compile(`(() => {
         const saved = view({_meta: {viewportObservation: url.viewportObservation}, content: []}, revisions.browser);
         return Object.freeze({clickAt: saved.clickAt});
       }
-      if (url !== undefined) await b.navigate({url});
+      if (typeof url === 'string') {
+        const target = url.trim();
+        const forceReload = Boolean(opts && typeof opts === 'object' && opts.reload === true);
+        if (!forceReload && target && lastPageURL && lastPageURL === target) {
+          const current = await read();
+          if (extractPageURL(current.text) === target) return current;
+        }
+        await b.navigate({url: target});
+        lastPageURL = target;
+      } else if (url !== undefined) {
+        await b.navigate({url});
+      }
       // Return the observed page itself: scripts read v.text right after
       // navigating, and every view can observe again.
       return read();

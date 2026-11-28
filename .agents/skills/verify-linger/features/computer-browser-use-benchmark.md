@@ -113,3 +113,7 @@ python3 apps/computer/benchmarks/ui-benchmark/run_ab.py \
   --model gpt-6.2-astra --provider openai --effort medium \
   --out /tmp/ab-tier3
 ```
+
+## Reusable 4-Stage Concurrent Release Gate Workflow
+
+For pre-release regression after any CUA optimization or bug fix, invoke the saved Antigravity workflow in [`apps/computer/benchmarks/ui-benchmark/workflows/three_os_release_gate.py`](../../../../apps/computer/benchmarks/ui-benchmark/workflows/three_os_release_gate.py) (skill: [`.agents/skills/three-os-cua-gate/SKILL.md`](../../three-os-cua-gate/SKILL.md)). It fans out four conflict-free agents concurrently—macOS, Windows 11, Linux 117, and Repository PR Gates + dual Codex/Claude adversarial review—supports an optional serialized `auto_fix` coordinator pass, cleans up all target hosts, and aggregates all four reports into one Go/No-Go summary table.

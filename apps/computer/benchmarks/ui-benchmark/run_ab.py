@@ -76,7 +76,47 @@ def default_playwright_entry():
     cand = REPO_ROOT / "apps" / "computer" / "node_modules" / "@playwright" / "mcp" / "cli.js"
     if cand.is_file():
         return str(cand)
+    if sys.platform == "win32":
+        win_cand = (
+            Path(os.environ.get("LOCALAPPDATA", ""))
+            / "Programs"
+            / "Linger"
+            / "resources"
+            / "cli"
+            / "computer-tools"
+            / "node_modules"
+            / "@playwright"
+            / "mcp"
+            / "cli.js"
+        )
+        if win_cand.is_file():
+            return str(win_cand)
     raise RuntimeError("Playwright MCP entry not found; set LINGER_PLAYWRIGHT_COMPAT_ENTRY")
+
+
+def stop_process_tree(proc: subprocess.Popen | None):
+    """Stop a subprocess cleanly, using taskkill /T /F on Windows to avoid leaked child trees."""
+    if proc is None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=5)
+    except Exception:
+        if sys.platform == "win32":
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        else:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        try:
+            proc.wait(timeout=3)
+        except Exception:
+            pass
 
 
 def default_node_bin():
@@ -159,11 +199,7 @@ class LingerHost:
             (self.host_dir / "stop").write_text("stop\n", encoding="utf-8")
             self.proc.wait(timeout=15)
         except Exception:
-            self.proc.terminate()
-            try:
-                self.proc.wait(timeout=5)
-            except Exception:
-                self.proc.kill()
+            stop_process_tree(self.proc)
         finally:
             self._log.close()
 
@@ -206,6 +242,13 @@ def run_codex_turn(
             "agents.enabled=false",
         ]:
             args += ["-c", opt]
+        if linger_endpoint:
+            args += [
+                "-c",
+                f"mcp_servers.computer.url={json.dumps(linger_endpoint)}",
+                "-c",
+                'mcp_servers.computer.default_tools_approval_mode="approve"',
+            ]
         thread_config = {
             "model_reasoning_effort": effort,
             "mcp_servers": {
@@ -218,6 +261,7 @@ def run_codex_turn(
         approval_policy = "on-request"
     else:
         args = [codex_bin, "-c", "features.code_mode_host=true", "app-server", "--listen", "stdio://"]
+        linux_mcp = None
         if sys.platform == "darwin":
             args += [
                 "--plugin-mcp-launch-cwd",
@@ -244,6 +288,27 @@ def run_codex_turn(
             ]
             if node_repl:
                 args += ["--mcp-launch-cwd", "node_repl", node_repl, str(codex_home)]
+        elif sys.platform.startswith("linux"):
+            # Official Codex Desktop / Sky CUA is not shipped for Linux; when the bundled
+            # unified-computer-use plugin is absent, attach Playwright MCP so Stock Codex can
+            # still run live browser benchmarks head-to-head against Linger on Linux.
+            has_bundled = (codex_home / "plugins" / "cache" / "openai-bundled" / "unified-computer-use").is_dir()
+            if not has_bundled:
+                pw_args = [default_playwright_entry(), "--isolated", "--no-sandbox"]
+                chrome_override = os.environ.get("LINGER_UI_BROWSER_CHROME", "").strip()
+                if chrome_override and Path(chrome_override).is_file():
+                    pw_args += ["--executable-path", chrome_override]
+                linux_mcp = {
+                    "playwright": {
+                        "command": default_node_bin(),
+                        "args": pw_args,
+                        "default_tools_approval_mode": "approve",
+                    }
+                }
+            else:
+                linux_mcp = None
+        else:
+            linux_mcp = None
         for opt in [
             "features.memories=false",
             "features.memory_tool=false",
@@ -255,6 +320,17 @@ def run_codex_turn(
         ]:
             args += ["-c", opt]
         thread_config = {"model_reasoning_effort": effort}
+        if sys.platform.startswith("linux") and linux_mcp:
+            thread_config["mcp_servers"] = linux_mcp
+            pw_cfg = linux_mcp["playwright"]
+            args += [
+                "-c",
+                f"mcp_servers.playwright.command={json.dumps(pw_cfg['command'])}",
+                "-c",
+                f"mcp_servers.playwright.args={json.dumps(pw_cfg['args'])}",
+                "-c",
+                'mcp_servers.playwright.default_tools_approval_mode="approve"',
+            ]
         approval_policy = "never"
 
     proc = subprocess.Popen(
@@ -314,7 +390,10 @@ def run_codex_turn(
         rem = deadline - time.monotonic()
         if rem <= 0:
             raise TimeoutError("turn timed out")
-        item = q.get(timeout=rem)
+        try:
+            item = q.get(timeout=rem)
+        except queue.Empty as exc:
+            raise TimeoutError("turn timed out") from exc
         if item is None:
             raise RuntimeError("codex app-server exited unexpectedly")
         return item
@@ -445,11 +524,7 @@ def run_codex_turn(
         try:
             proc.wait(timeout=5)
         except Exception:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except Exception:
-                proc.kill()
+            stop_process_tree(proc)
 
     elapsed = round(answer_mono - dispatch_mono, 3) if (dispatch_mono is not None and answer_mono is not None) else 0.0
     final_answer = messages[-1] if messages else ""
@@ -591,10 +666,10 @@ def run_tier1(args, host_bin: Path | None, cua_path: str):
                     if host is not None:
                         host.stop()
                     try:
-                        fix_proc.terminate()
-                        fix_proc.wait(timeout=5)
-                    except Exception:
-                        fix_proc.kill()
+                        (trial_dir / ".fixture-stop").write_text("stop\n", encoding="utf-8")
+                    except OSError:
+                        pass
+                    stop_process_tree(fix_proc)
                     shutil.rmtree(agent_cwd, ignore_errors=True)
 
     # Run independent Tier 1 black-box scorer
@@ -685,10 +760,10 @@ def run_tier2(args, host_bin: Path | None, cua_path: str):
                     if host is not None:
                         host.stop()
                     try:
-                        fix_proc.terminate()
-                        fix_proc.wait(timeout=5)
-                    except Exception:
-                        fix_proc.kill()
+                        (trial_dir / ".fixture-stop").write_text("stop\n", encoding="utf-8")
+                    except OSError:
+                        pass
+                    stop_process_tree(fix_proc)
                     shutil.rmtree(host_tmp, ignore_errors=True)
 
                 grade_cmd = [sys.executable, str(TIER2_DIR / "suite3os.py"), "grade", case_id, str(trial_dir)]
@@ -801,10 +876,10 @@ def run_tier3(args, host_bin: Path | None, cua_path: str):
                     if host is not None:
                         host.stop()
                     try:
-                        fix_proc.terminate()
-                        fix_proc.wait(timeout=5)
-                    except Exception:
-                        fix_proc.kill()
+                        (trial_dir / ".fixture-stop").write_text("stop\n", encoding="utf-8")
+                    except OSError:
+                        pass
+                    stop_process_tree(fix_proc)
                     shutil.rmtree(host_tmp, ignore_errors=True)
 
                 grade_res = subprocess.run(

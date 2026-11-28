@@ -770,3 +770,46 @@ return {done: p2.text.includes("Done"), refErr, w2Ok: w2.text.includes("snapshot
 		t.Fatalf("unexpected helper result: %s (calls=%v)", res.Value, calls)
 	}
 }
+
+func TestPageSkipsRedundantNavigateWhenAlreadyOnURL(t *testing.T) {
+	currentURL := ""
+	var calls []string
+	r := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
+		calls = append(calls, c.Method)
+		switch c.Method {
+		case "navigate":
+			var args struct {
+				URL string `json:"url"`
+			}
+			_ = json.Unmarshal(c.Arguments, &args)
+			currentURL = args.URL
+			return json.RawMessage(`{}`), nil
+		case "snapshot":
+			text := "### Page\n- Page URL: " + currentURL + "\n### Snapshot\n```yaml\n- button \"Start\" [ref=e1]\n```"
+			return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": text}}})
+		default:
+			return nil, errors.New("unexpected method: " + c.Method)
+		}
+	}, Limits{})
+
+	// First visit navigates once and observes.
+	execute(t, r, `const v = await ui.page("http://127.0.0.1:9999/task"); return v.text.includes("Start");`)
+	// Second ui.page(sameURL) in a later ui_exec call skips navigate and reads live state.
+	execute(t, r, `const v = await ui.page("http://127.0.0.1:9999/task"); return v.text.includes("Start");`)
+	if got := strings.Join(calls, ","); got != "navigate,snapshot,snapshot" {
+		t.Fatalf("expected redundant navigate to be skipped, got calls=%s", got)
+	}
+
+	// Explicit reload=true forces navigation.
+	execute(t, r, `await ui.page("http://127.0.0.1:9999/task", {reload: true});`)
+	if got := strings.Join(calls, ","); got != "navigate,snapshot,snapshot,navigate,snapshot" {
+		t.Fatalf("expected explicit reload to navigate, got calls=%s", got)
+	}
+
+	// If the page moved elsewhere, ui.page(originalURL) navigates back.
+	currentURL = "http://127.0.0.1:9999/done"
+	execute(t, r, `await ui.page("http://127.0.0.1:9999/task");`)
+	if got := strings.Join(calls, ","); got != "navigate,snapshot,snapshot,navigate,snapshot,snapshot,navigate,snapshot" {
+		t.Fatalf("expected drifted page to re-navigate, got calls=%s", got)
+	}
+}

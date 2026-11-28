@@ -102,6 +102,10 @@ python3 apps/computer/benchmarks/ui-benchmark/run_ab.py \
   --out /tmp/ab-tier1
 ```
 
+### Reusable 4-Stage Release Gate Workflow (`workflows/three_os_release_gate.py`)
+
+To run macOS regression, Windows 11 remote regression, Linux 117 remote Xvfb/AT-SPI regression, and Repository PR Gates + dual adversarial Code Review (Codex + Claude) concurrently and aggregate all four results into one Go/No-Go Markdown table, invoke the saved Antigravity workflow via [`three-os-cua-gate`](../../../../.agents/skills/three-os-cua-gate/SKILL.md) (entry script: [`workflows/three_os_release_gate.py`](./workflows/three_os_release_gate.py), schema: [`workflows/workflow.json`](./workflows/workflow.json)).
+
 ## Ownership & Skill Entry
 
 See [`.agents/skills/verify-linger/features/computer-browser-use-benchmark.md`](../../../../.agents/skills/verify-linger/features/computer-browser-use-benchmark.md)

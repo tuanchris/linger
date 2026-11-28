@@ -1096,6 +1096,18 @@ func (c *cuaSession) finishInput(ctx context.Context, name string, arguments map
 		result = c.withWindowState(ctx, arguments, result, visual)
 	}
 	if err == nil && (name == "get_window_state" || name == "list_windows" || inputTools[name]) && ctx.Value(cuaInternalInput{}) == nil && !failed(result) {
+		if name == "list_windows" {
+			if appFilter, _ := arguments["app"].(string); strings.TrimSpace(appFilter) != "" {
+				var listed struct {
+					Structured struct {
+						Windows []json.RawMessage `json:"windows"`
+					} `json:"structuredContent"`
+				}
+				if json.Unmarshal(result, &listed) == nil && len(listed.Structured.Windows) == 0 {
+					result = withNote(result, fmt.Sprintf("No windows matched app=%q. Process names can differ from window titles; call list_windows({}) without an app filter and match by window title instead.", appFilter))
+				}
+			}
+		}
 		if note := modalPanelNote(ctx, arguments["pid"], arguments["window_id"]); note != "" {
 			result = withNote(result, note)
 		}

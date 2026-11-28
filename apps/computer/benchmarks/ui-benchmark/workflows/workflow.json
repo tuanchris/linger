@@ -1,0 +1,41 @@
+{
+  "name": "three-os-cua-gate",
+  "description": "Concurrent 4-stage 3-OS CUA regression, re-verification, repository PR gate, and dual adversarial Code Review workflow.",
+  "entry": "three_os_release_gate.py",
+  "args": {
+    "type": "object",
+    "properties": {
+      "base_ref": {
+        "type": "string",
+        "default": "origin/main",
+        "description": "Git base ref for repository PR gates and code review diff."
+      },
+      "win_host": {
+        "type": "string",
+        "default": "ASUS@192.168.20.234",
+        "description": "SSH target for the unlocked Windows 11 test machine."
+      },
+      "linux_host": {
+        "type": "string",
+        "default": "junwen@192.168.10.117",
+        "description": "SSH target for the Linux X11/Xvfb test machine."
+      },
+      "tier_scope": {
+        "type": "string",
+        "default": "quick",
+        "enum": ["quick", "full"],
+        "description": "'quick' runs Tier 0 + targeted Tier 1/2/3 regression; 'full' runs all 4 tiers across all 3 OSes."
+      },
+      "auto_fix": {
+        "type": "boolean",
+        "default": false,
+        "description": "When true, runs a single coordinator fix pass if any OS or gate reports blockers, then re-verifies affected stages."
+      },
+      "suite20_dir": {
+        "type": "string",
+        "default": "/Users/binjunwen/Documents/Codex/2026-11-27/WHI-987-web-grid/suite20",
+        "description": "Local path to frozen suite20 upstream assets for Tier 2 macOS."
+      }
+    }
+  }
+}
