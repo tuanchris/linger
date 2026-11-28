@@ -45,6 +45,7 @@ import (
 	artifactstore "github.com/simplexai-labs/linger/apps/teamhub/internal/artifact"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/custommcp"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/documenttext"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalsource"
@@ -175,6 +176,7 @@ type App struct {
 	tracking                       *reminder.TrackingService
 	documentComments               *document.CommentService
 	externalSources                *externalsource.Service
+	customMCP                      *custommcp.Service
 	composioClient                 *composio.Client
 	personalInsights               *personalinsight.Service
 	personalProfile                *personalprofile.Service

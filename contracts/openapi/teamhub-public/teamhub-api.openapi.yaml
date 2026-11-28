@@ -2407,6 +2407,127 @@ paths:
           $ref: '../components/common.yaml#/components/responses/NotFound'
         '503':
           $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
+  /v0/custom-mcp-servers:
+    get:
+      tags: [External Sources]
+      operationId: listCustomMcpServers
+      summary: List the Account's custom MCP servers without their tokens.
+      responses:
+        '200':
+          description: Saved servers and whether a token can be saved.
+          content:
+            application/json:
+              schema: { $ref: '../components/custom-mcp-servers.yaml#/components/schemas/CustomMcpServerList' }
+        '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
+    post:
+      tags: [External Sources]
+      operationId: createCustomMcpServer
+      summary: Check a Streamable HTTP MCP server and save it with the tools it lists.
+      description: >-
+        TeamHub initializes a session and lists the server's tools before saving. A server that
+        cannot be reached or lists no tools is refused with 400 CUSTOM_MCP_UNREACHABLE. No Agent
+        may use the server until the owner grants it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '../components/custom-mcp-servers.yaml#/components/schemas/CreateCustomMcpServerRequest' }
+      responses:
+        '201':
+          description: Saved server.
+          content:
+            application/json:
+              schema: { $ref: '../components/custom-mcp-servers.yaml#/components/schemas/CustomMcpServer' }
+        '400': { $ref: '../components/common.yaml#/components/responses/BadRequest' }
+        '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
+        '409': { $ref: '../components/common.yaml#/components/responses/Conflict' }
+        '503': { $ref: '../components/common.yaml#/components/responses/ServiceUnavailable' }
+  /v0/custom-mcp-servers/{customMcpServerId}:
+    parameters:
+      - name: customMcpServerId
+        in: path
+        required: true
+        schema: { $ref: '../components/common.yaml#/components/schemas/Id' }
+    patch:
+      tags: [External Sources]
+      operationId: updateCustomMcpServer
+      summary: Change a custom MCP server, check it again and replace its tool list.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '../components/custom-mcp-servers.yaml#/components/schemas/UpdateCustomMcpServerRequest' }
+      responses:
+        '200':
+          description: Server after the update.
+          content:
+            application/json:
+              schema: { $ref: '../components/custom-mcp-servers.yaml#/components/schemas/CustomMcpServer' }
+        '400': { $ref: '../components/common.yaml#/components/responses/BadRequest' }
+        '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
+        '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
+        '409': { $ref: '../components/common.yaml#/components/responses/Conflict' }
+        '503': { $ref: '../components/common.yaml#/components/responses/ServiceUnavailable' }
+    delete:
+      tags: [External Sources]
+      operationId: deleteCustomMcpServer
+      summary: Delete a custom MCP server and every Agent grant to it.
+      responses:
+        '204':
+          description: Deleted; the next relayed call from any Agent is refused.
+        '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
+        '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
+  /v0/custom-mcp-servers/{customMcpServerId}/agent-grants:
+    parameters:
+      - name: customMcpServerId
+        in: path
+        required: true
+        schema: { $ref: '../components/common.yaml#/components/schemas/Id' }
+    get:
+      tags: [External Sources, Agents]
+      operationId: listCustomMcpServerAgentAccess
+      summary: List the Agents that may use this server and their current access.
+      description: >-
+        The same Agents as for an external connection: the Account's AnotherMe identities, the
+        general Agents that share a Room with its Human, and every Agent that already has a Grant.
+      responses:
+        '200':
+          description: Eligible Agents and current Grant state.
+          content:
+            application/json:
+              schema: { $ref: '../components/external-sources.yaml#/components/schemas/ExternalConnectionAgentAccessList' }
+        '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
+        '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
+  /v0/custom-mcp-servers/{customMcpServerId}/agent-grants/{agentActorId}:
+    parameters:
+      - name: customMcpServerId
+        in: path
+        required: true
+        schema: { $ref: '../components/common.yaml#/components/schemas/Id' }
+      - name: agentActorId
+        in: path
+        required: true
+        schema: { $ref: '../components/common.yaml#/components/schemas/Id' }
+    put:
+      tags: [External Sources, Agents]
+      operationId: setCustomMcpServerAgentAccess
+      summary: Grant or revoke one eligible Agent's access to this server.
+      description: An Agent can hold at most 20 custom MCP servers; one more answers 409 CUSTOM_MCP_AGENT_LIMIT.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '../components/external-sources.yaml#/components/schemas/SetExternalConnectionAgentAccessRequest' }
+      responses:
+        '200':
+          description: Current Grant state after the idempotent update.
+          content:
+            application/json:
+              schema: { $ref: '../components/external-sources.yaml#/components/schemas/ExternalConnectionAgentAccess' }
+        '400': { $ref: '../components/common.yaml#/components/responses/BadRequest' }
+        '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
+        '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
+        '409': { $ref: '../components/common.yaml#/components/responses/Conflict' }
   /v0/external-connections:
     get:
       tags: [External Sources]

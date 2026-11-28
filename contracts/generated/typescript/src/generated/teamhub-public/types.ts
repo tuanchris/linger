@@ -1938,6 +1938,92 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/custom-mcp-servers": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** List the Account's custom MCP servers without their tokens. */
+    get: operations["listCustomMcpServers"];
+    put?: never;
+    /**
+     * Check a Streamable HTTP MCP server and save it with the tools it lists.
+     * @description TeamHub initializes a session and lists the server's tools before saving. A server that cannot be reached or lists no tools is refused with 400 CUSTOM_MCP_UNREACHABLE. No Agent may use the server until the owner grants it.
+     */
+    post: operations["createCustomMcpServer"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/custom-mcp-servers/{customMcpServerId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        customMcpServerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** Delete a custom MCP server and every Agent grant to it. */
+    delete: operations["deleteCustomMcpServer"];
+    options?: never;
+    head?: never;
+    /** Change a custom MCP server, check it again and replace its tool list. */
+    patch: operations["updateCustomMcpServer"];
+    trace?: never;
+  };
+  "/v0/custom-mcp-servers/{customMcpServerId}/agent-grants": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        customMcpServerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /**
+     * List the Agents that may use this server and their current access.
+     * @description The same Agents as for an external connection: the Account's AnotherMe identities, the general Agents that share a Room with its Human, and every Agent that already has a Grant.
+     */
+    get: operations["listCustomMcpServerAgentAccess"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/custom-mcp-servers/{customMcpServerId}/agent-grants/{agentActorId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        customMcpServerId: components["schemas"]["Id"];
+        agentActorId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    /**
+     * Grant or revoke one eligible Agent's access to this server.
+     * @description An Agent can hold at most 20 custom MCP servers; one more answers 409 CUSTOM_MCP_AGENT_LIMIT.
+     */
+    put: operations["setCustomMcpServerAgentAccess"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/external-connections": {
     parameters: {
       query?: never;
@@ -7400,6 +7486,66 @@ export interface components {
       items: components["schemas"]["MemoryEntryListItem"][];
       next_cursor?: components["schemas"]["Cursor"];
     };
+    /** @description Lowercase slug that names the server to Agents; their Runtime shows its tools as mcp__<name>__<tool>. Unique per Account. computer, teamhub and browser are reserved. */
+    CustomMcpServerName: string;
+    /**
+     * Format: uri
+     * @description Streamable HTTP MCP endpoint, http:// or https://. Loopback and private network addresses are allowed; link-local addresses are refused. A Bearer token sent to an http:// endpoint travels unencrypted.
+     */
+    CustomMcpServerUrl: string;
+    CustomMcpTool: {
+      name: string;
+      description: string;
+    };
+    CustomMcpServer: {
+      id: components["schemas"]["Id"];
+      name: components["schemas"]["CustomMcpServerName"];
+      url: components["schemas"]["CustomMcpServerUrl"];
+      /** @description A token is saved; TeamHub never returns it. */
+      has_bearer_token: boolean;
+      /** @description Tools the server listed at the last check; Agents may call only these. */
+      tools: components["schemas"]["CustomMcpTool"][];
+      /** Format: int64 */
+      revision: number;
+      /** Format: date-time */
+      checked_at: string;
+      /** Format: date-time */
+      created_at: string;
+    };
+    CustomMcpServerList: {
+      servers: components["schemas"]["CustomMcpServer"][];
+      /** @description The deployment sets TEAMHUB_SECRET_ENCRYPTION_KEY, so a Bearer token can be saved. Servers without a token work either way. */
+      token_storage_available: boolean;
+    };
+    CreateCustomMcpServerRequest: {
+      name: components["schemas"]["CustomMcpServerName"];
+      url: components["schemas"]["CustomMcpServerUrl"];
+      bearer_token?: string;
+    };
+    /** @description Omitted fields keep their value. clear_bearer_token removes the saved token and cannot be combined with bearer_token. Every update checks the server again and replaces its tool list. */
+    UpdateCustomMcpServerRequest: {
+      /** Format: int64 */
+      expected_revision: number;
+      name?: components["schemas"]["CustomMcpServerName"];
+      url?: components["schemas"]["CustomMcpServerUrl"];
+      bearer_token?: string;
+      clear_bearer_token?: boolean;
+    };
+    ExternalConnectionAgentAccess: {
+      agent_actor_id: components["schemas"]["Id"];
+      agent_management_id: string;
+      agent_display_name: string;
+      tenant_id: components["schemas"]["Id"];
+      granted: boolean;
+      /** Format: int64 */
+      revision: number;
+    };
+    ExternalConnectionAgentAccessList: {
+      agents: components["schemas"]["ExternalConnectionAgentAccess"][];
+    };
+    SetExternalConnectionAgentAccessRequest: {
+      granted: boolean;
+    };
     /** @description Stable catalog key. TeamHub validates app availability and capabilities. */
     ExternalAppKey: string;
     /** @enum {string} */
@@ -7469,21 +7615,6 @@ export interface components {
     };
     SetExternalConnectionAutoRemindersRequest: {
       enabled: boolean;
-    };
-    ExternalConnectionAgentAccess: {
-      agent_actor_id: components["schemas"]["Id"];
-      agent_management_id: string;
-      agent_display_name: string;
-      tenant_id: components["schemas"]["Id"];
-      granted: boolean;
-      /** Format: int64 */
-      revision: number;
-    };
-    ExternalConnectionAgentAccessList: {
-      agents: components["schemas"]["ExternalConnectionAgentAccess"][];
-    };
-    SetExternalConnectionAgentAccessRequest: {
-      granted: boolean;
     };
     DisconnectExternalConnectionRequest: {
       /** Format: int64 */
@@ -12294,6 +12425,163 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
       503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  listCustomMcpServers: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Saved servers and whether a token can be saved. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CustomMcpServerList"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+    };
+  };
+  createCustomMcpServer: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CreateCustomMcpServerRequest"];
+      };
+    };
+    responses: {
+      /** @description Saved server. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CustomMcpServer"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  deleteCustomMcpServer: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        customMcpServerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Deleted; the next relayed call from any Agent is refused. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  updateCustomMcpServer: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        customMcpServerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpdateCustomMcpServerRequest"];
+      };
+    };
+    responses: {
+      /** @description Server after the update. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CustomMcpServer"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  listCustomMcpServerAgentAccess: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        customMcpServerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Eligible Agents and current Grant state. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ExternalConnectionAgentAccessList"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  setCustomMcpServerAgentAccess: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        customMcpServerId: components["schemas"]["Id"];
+        agentActorId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["SetExternalConnectionAgentAccessRequest"];
+      };
+    };
+    responses: {
+      /** @description Current Grant state after the idempotent update. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ExternalConnectionAgentAccess"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
     };
   };
   listExternalConnections: {

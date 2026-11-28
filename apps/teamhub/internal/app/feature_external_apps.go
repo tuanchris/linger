@@ -11,11 +11,13 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentconnectedapps"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/custommcp"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalsource"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/proactive"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/secretbox"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
+	teamhubinternal "github.com/simplexai-labs/linger/contracts-go/teamhubinternal"
 )
 
 // registerExternalApps builds connected apps over Composio, or over the
@@ -59,6 +61,7 @@ func (a *App) registerExternalApps(ctx context.Context, cfg config.ExternalAppsC
 		sources.ConfigureFeishu(computer, client, &http.Client{Timeout: config.ExternalSourceRequestTimeout})
 	}
 	a.externalSources = sources
+	a.customMCP = custommcp.New(a.pool, keyBox, nil)
 	a.agentConnectedApps = agentconnectedapps.New(a.pool, agentAuthorization, sources,
 		agentconnectedapps.WithNativeToolkit(client, sources.FeishuMailTools()))
 	a.agentConnectedApps.SetLogger(a.logger)
@@ -109,6 +112,25 @@ func (a *App) agentConnectedAppKeys(ctx context.Context, tx pgx.Tx, agentActorID
 		keys = append(keys, connection.AppKey)
 	}
 	return keys, nil
+}
+
+// agentCustomMcpServers lists the servers granted to the Agent for its
+// effective resources.
+func (a *App) agentCustomMcpServers(ctx context.Context, tx pgx.Tx, agentActorID, tenantID string) ([]teamhubinternal.AgentCustomMcpServer, error) {
+	if a.customMCP == nil {
+		return []teamhubinternal.AgentCustomMcpServer{}, nil
+	}
+	servers, err := a.customMCP.AgentServersInTx(ctx, tx, agentActorID, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]teamhubinternal.AgentCustomMcpServer, 0, len(servers))
+	for _, server := range servers {
+		result = append(result, teamhubinternal.AgentCustomMcpServer{
+			McpId: server.ID, Name: server.Name, Url: server.URL, ToolNames: server.ToolNames, Revision: server.Revision,
+		})
+	}
+	return result, nil
 }
 
 // onboardingConnections reads the Connected App accounts granted to

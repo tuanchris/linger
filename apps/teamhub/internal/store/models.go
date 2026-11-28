@@ -432,6 +432,30 @@ type ComposioSetting struct {
 	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
 }
 
+type CustomMcpAgentGrant struct {
+	ServerID         string             `json:"server_id"`
+	AgentActorID     string             `json:"agent_actor_id"`
+	TenantID         string             `json:"tenant_id"`
+	GrantedByActorID string             `json:"granted_by_actor_id"`
+	Status           string             `json:"status"`
+	Revision         int64              `json:"revision"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+}
+
+type CustomMcpServer struct {
+	ID                string             `json:"id"`
+	AccountID         string             `json:"account_id"`
+	Name              string             `json:"name"`
+	Url               string             `json:"url"`
+	SealedBearerToken []byte             `json:"sealed_bearer_token"`
+	Tools             []byte             `json:"tools"`
+	Revision          int64              `json:"revision"`
+	CheckedAt         pgtype.Timestamptz `json:"checked_at"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+}
+
 type Decision struct {
 	ID                  string             `json:"id"`
 	TenantID            string             `json:"tenant_id"`

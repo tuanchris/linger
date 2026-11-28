@@ -24,6 +24,23 @@ Go service owning Human HTTP/SSE, Agent callbacks, and active product state.
 - Connector authorization defaults to the public Web callback. For a desktop
   request, pass only a validated one-time loopback address to Composio.
   TeamHub verifies connection status independently under the signed-in Account.
+- Custom MCP servers (`internal/custommcp`, `/v0/custom-mcp-servers`) are
+  Streamable HTTP endpoints an Account adds on the Connectors page. Create and
+  update run `initialize` and `tools/list` first and save the listed tools;
+  a server that fails either answers `CUSTOM_MCP_UNREACHABLE`. URLs may be
+  `http://` or `https://`, loopback and private addresses included, but not
+  literal link-local, unspecified or multicast addresses. A Bearer token is
+  sealed with `TEAMHUB_SECRET_ENCRYPTION_KEY` and never returned; without the
+  key only token-less servers can be saved. Names are unique per Account and
+  `computer`, `teamhub` and `browser` are reserved, because the Daemon and
+  TeamHub already give Agents those servers. Grants follow the external
+  connection eligibility rule, and an Agent holds at most 20
+  (`CUSTOM_MCP_AGENT_LIMIT`), the Runtime's MCP resource limit; redirects are
+  never followed. Effective resources list the granted servers
+  without credentials, and their ids and revisions change `effective_sha256`.
+  Agent Service calls `POST /v0/agents/{agentId}/custom-mcp-servers/{id}/credentials`
+  before every request it relays; it answers 404 once the grant is revoked or
+  the server deleted and 409 once the server changed, so the next call stops.
 - Feishu Mail is the one connected app TeamHub runs itself
   (`internal/feishu`, `externalsource/feishu.go`): Composio has no Feishu
   toolkit. Every call runs through the owner's own lark-cli on the online

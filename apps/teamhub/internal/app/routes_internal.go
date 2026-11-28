@@ -54,6 +54,7 @@ func (a *App) agentServiceRoutes() []contractRoute {
 		route(http.MethodPost, "/v0/agent-runtime/trusted-turns", nil, agentService, a.submitAgentRuntimeTrustedTurn),
 		route(http.MethodGet, "/v0/agent-runtime/wakes", nil, agentService, a.streamAgentWakes),
 		route(http.MethodGet, "/v0/agent-runtime/work-state", teamhubinternal.GetAgentRuntimeWorkStateParams{}, agentService, a.getAgentRuntimeWorkState),
+		route(http.MethodPost, "/v0/agents/:agentId/custom-mcp-servers/:customMcpServerId/credentials", nil, agentService, a.issueAgentCustomMcpCredential),
 		route(http.MethodGet, "/v0/agents/:agentId/effective-resources", nil, agentService, a.getAgentEffectiveResources),
 		route(http.MethodGet, "/v0/agents/:agentId/identity", nil, agentService, a.getAgentIdentity),
 		route(http.MethodGet, "/v0/agents/:agentId/participant-task:resolve", teamhubinternal.ResolveAgentParticipantTaskByWorkRoomParams{}, agentService, a.resolveAgentParticipantTaskByWorkRoom),

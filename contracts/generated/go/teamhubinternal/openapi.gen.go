@@ -2604,6 +2604,31 @@ type AgentActorRef struct {
 	Kind ActorKind `json:"kind"`
 }
 
+// AgentCustomMcpCredential defines model for AgentCustomMcpCredential.
+type AgentCustomMcpCredential struct {
+	// Headers HTTP headers to add to the upstream request, such as Authorization. Never log them.
+	Headers map[string]string `json:"headers"`
+}
+
+// AgentCustomMcpCredentialRequest defines model for AgentCustomMcpCredentialRequest.
+type AgentCustomMcpCredentialRequest struct {
+	Revision int64 `json:"revision"`
+}
+
+// AgentCustomMcpServer One custom MCP server granted to the Agent, without credentials. Agent Service relays the Runtime's calls to url and fetches the credential for each call, so a revoked grant stops the next call.
+type AgentCustomMcpServer struct {
+	// McpId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	McpId Id `json:"mcp_id"`
+
+	// Name Lowercase slug that names the server to Agents; their Runtime shows its tools as mcp__<name>__<tool>. Unique per Account. computer, teamhub and browser are reserved.
+	Name      CustomMcpServerName `json:"name"`
+	Revision  int64               `json:"revision"`
+	ToolNames []string            `json:"tool_names"`
+
+	// Url Streamable HTTP MCP endpoint, http:// or https://. Loopback and private network addresses are allowed; link-local addresses are refused. A Bearer token sent to an http:// endpoint travels unencrypted.
+	Url CustomMcpServerUrl `json:"url"`
+}
+
 // AgentEffectiveResources defines model for AgentEffectiveResources.
 type AgentEffectiveResources struct {
 	// ConnectableAppKeys Sorted keys of every catalog app a Human can connect for Agents, such as linear, with or without a Composio key, so the Agent asks for authorization with teamhub apps connect instead of reaching the app another way. A fixed catalog, so the digest leaves it out; Agent Service renders it again on every Run.
@@ -2614,6 +2639,9 @@ type AgentEffectiveResources struct {
 
 	// ConnectedApps TeamHub currently has a Composio API key, from the environment or saved on the Apps page, so the Agent is taught and allowed the connected app commands.
 	ConnectedApps bool `json:"connected_apps"`
+
+	// CustomMcpServers Custom MCP servers granted to the Agent, sorted by name, without credentials; their ids and revisions are in effective_sha256. An older TeamHub omits the field, which means none.
+	CustomMcpServers *[]AgentCustomMcpServer `json:"custom_mcp_servers,omitempty"`
 
 	// EffectiveSha256 Deterministic digest of the effective Skill set, connected_apps and connected_app_keys; Agent Service compares it at Run boundaries.
 	EffectiveSha256 string                `json:"effective_sha256"`
@@ -3580,6 +3608,12 @@ type CreateRuntimePermissionReviewRequest struct {
 
 // Cursor Opaque pagination cursor. Clients must not parse or modify it.
 type Cursor = string
+
+// CustomMcpServerName Lowercase slug that names the server to Agents; their Runtime shows its tools as mcp__<name>__<tool>. Unique per Account. computer, teamhub and browser are reserved.
+type CustomMcpServerName = string
+
+// CustomMcpServerUrl Streamable HTTP MCP endpoint, http:// or https://. Loopback and private network addresses are allowed; link-local addresses are refused. A Bearer token sent to an http:// endpoint travels unencrypted.
+type CustomMcpServerUrl = string
 
 // DeleteAgentExecutionContextRequest defines model for DeleteAgentExecutionContextRequest.
 type DeleteAgentExecutionContextRequest struct {
@@ -5707,6 +5741,9 @@ type EnqueueAgentRuntimeSteerJSONRequestBody = EnqueueAgentSteerRequest
 
 // SubmitAgentRuntimeTrustedTurnJSONRequestBody defines body for SubmitAgentRuntimeTrustedTurn for application/json ContentType.
 type SubmitAgentRuntimeTrustedTurnJSONRequestBody = SubmitAgentTrustedTurnRequest
+
+// IssueTeamHubAgentCustomMcpCredentialJSONRequestBody defines body for IssueTeamHubAgentCustomMcpCredential for application/json ContentType.
+type IssueTeamHubAgentCustomMcpCredentialJSONRequestBody = AgentCustomMcpCredentialRequest
 
 // CreateAgentWorkItemJSONRequestBody defines body for CreateAgentWorkItem for application/json ContentType.
 type CreateAgentWorkItemJSONRequestBody = AgentWorkItemCreateRequest

@@ -412,6 +412,46 @@ paths:
           $ref: ../components/common.yaml#/components/responses/NotFound
         "500":
           $ref: ../components/common.yaml#/components/responses/InternalError
+  /v0/agents/{agentId}/custom-mcp-servers/{customMcpServerId}/credentials:
+    parameters:
+      - $ref: "#/components/parameters/AgentId"
+      - name: customMcpServerId
+        in: path
+        required: true
+        schema:
+          $ref: ../components/common.yaml#/components/schemas/Id
+    post:
+      tags:
+        - Agent Skills
+      operationId: issueTeamHubAgentCustomMcpCredential
+      summary: Recheck the Agent's grant to a custom MCP server and return the headers for one relayed request.
+      description: >-
+        Agent Service calls this before every request it relays to the server, so revoking the
+        grant or deleting the server stops the next call. 404 when the grant is gone, 409 when
+        the server changed after the Run's resources were read.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: ../components/custom-mcp-servers.yaml#/components/schemas/AgentCustomMcpCredentialRequest
+      responses:
+        "200":
+          description: Headers to add upstream; empty for a server without a token.
+          content:
+            application/json:
+              schema:
+                $ref: ../components/custom-mcp-servers.yaml#/components/schemas/AgentCustomMcpCredential
+        "400":
+          $ref: ../components/common.yaml#/components/responses/BadRequest
+        "401":
+          $ref: ../components/common.yaml#/components/responses/Unauthenticated
+        "404":
+          $ref: ../components/common.yaml#/components/responses/NotFound
+        "409":
+          $ref: ../components/common.yaml#/components/responses/Conflict
+        "500":
+          $ref: ../components/common.yaml#/components/responses/InternalError
   /v0/agents/{agentId}/work-items:
     parameters:
       - $ref: "#/components/parameters/AgentId"

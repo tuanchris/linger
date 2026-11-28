@@ -6077,6 +6077,17 @@ type ContextDocumentUploadRequest struct {
 // CreatableAgentType Agent type selectable through Human-facing Agent creation APIs. AnotherMe Agents are provisioned by TeamHub for their Human, never created through these APIs.
 type CreatableAgentType string
 
+// CreateCustomMcpServerRequest defines model for CreateCustomMcpServerRequest.
+type CreateCustomMcpServerRequest struct {
+	BearerToken *string `json:"bearer_token,omitempty"`
+
+	// Name Lowercase slug that names the server to Agents; their Runtime shows its tools as mcp__<name>__<tool>. Unique per Account. computer, teamhub and browser are reserved.
+	Name CustomMcpServerName `json:"name"`
+
+	// Url Streamable HTTP MCP endpoint, http:// or https://. Loopback and private network addresses are allowed; link-local addresses are refused. A Bearer token sent to an http:// endpoint travels unencrypted.
+	Url CustomMcpServerUrl `json:"url"`
+}
+
 // CreateExternalConnectionReauthorizationRequest defines model for CreateExternalConnectionReauthorizationRequest.
 type CreateExternalConnectionReauthorizationRequest struct {
 	// DesktopCallbackUrl One-time OAuth return address on the desktop client's IPv4 loopback listener.
@@ -6114,6 +6125,48 @@ type CurrentIdentityServerCapabilities string
 
 // Cursor Opaque pagination cursor. Clients must not parse or modify it.
 type Cursor = string
+
+// CustomMcpServer defines model for CustomMcpServer.
+type CustomMcpServer struct {
+	CheckedAt time.Time `json:"checked_at"`
+	CreatedAt time.Time `json:"created_at"`
+
+	// HasBearerToken A token is saved; TeamHub never returns it.
+	HasBearerToken bool `json:"has_bearer_token"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id Id `json:"id"`
+
+	// Name Lowercase slug that names the server to Agents; their Runtime shows its tools as mcp__<name>__<tool>. Unique per Account. computer, teamhub and browser are reserved.
+	Name     CustomMcpServerName `json:"name"`
+	Revision int64               `json:"revision"`
+
+	// Tools Tools the server listed at the last check; Agents may call only these.
+	Tools []CustomMcpTool `json:"tools"`
+
+	// Url Streamable HTTP MCP endpoint, http:// or https://. Loopback and private network addresses are allowed; link-local addresses are refused. A Bearer token sent to an http:// endpoint travels unencrypted.
+	Url CustomMcpServerUrl `json:"url"`
+}
+
+// CustomMcpServerList defines model for CustomMcpServerList.
+type CustomMcpServerList struct {
+	Servers []CustomMcpServer `json:"servers"`
+
+	// TokenStorageAvailable The deployment sets TEAMHUB_SECRET_ENCRYPTION_KEY, so a Bearer token can be saved. Servers without a token work either way.
+	TokenStorageAvailable bool `json:"token_storage_available"`
+}
+
+// CustomMcpServerName Lowercase slug that names the server to Agents; their Runtime shows its tools as mcp__<name>__<tool>. Unique per Account. computer, teamhub and browser are reserved.
+type CustomMcpServerName = string
+
+// CustomMcpServerUrl Streamable HTTP MCP endpoint, http:// or https://. Loopback and private network addresses are allowed; link-local addresses are refused. A Bearer token sent to an http:// endpoint travels unencrypted.
+type CustomMcpServerUrl = string
+
+// CustomMcpTool defines model for CustomMcpTool.
+type CustomMcpTool struct {
+	Description string `json:"description"`
+	Name        string `json:"name"`
+}
 
 // DecisionAnswer defines model for DecisionAnswer.
 type DecisionAnswer struct {
@@ -10367,6 +10420,19 @@ type UnifiedDocumentVersionRef struct {
 	VersionNumber int    `json:"version_number"`
 }
 
+// UpdateCustomMcpServerRequest Omitted fields keep their value. clear_bearer_token removes the saved token and cannot be combined with bearer_token. Every update checks the server again and replaces its tool list.
+type UpdateCustomMcpServerRequest struct {
+	BearerToken      *string `json:"bearer_token,omitempty"`
+	ClearBearerToken *bool   `json:"clear_bearer_token,omitempty"`
+	ExpectedRevision int64   `json:"expected_revision"`
+
+	// Name Lowercase slug that names the server to Agents; their Runtime shows its tools as mcp__<name>__<tool>. Unique per Account. computer, teamhub and browser are reserved.
+	Name *CustomMcpServerName `json:"name,omitempty"`
+
+	// Url Streamable HTTP MCP endpoint, http:// or https://. Loopback and private network addresses are allowed; link-local addresses are refused. A Bearer token sent to an http:// endpoint travels unencrypted.
+	Url *CustomMcpServerUrl `json:"url,omitempty"`
+}
+
 // UpdateVoiceSettingsRequest defines model for UpdateVoiceSettingsRequest.
 type UpdateVoiceSettingsRequest struct {
 	KeepLoadedSeconds *int `json:"keep_loaded_seconds,omitempty"`
@@ -11719,6 +11785,15 @@ type ChangePasswordJSONRequestBody = PasswordChangeRequest
 
 // LoginJSONRequestBody defines body for Login for application/json ContentType.
 type LoginJSONRequestBody = LoginRequest
+
+// CreateCustomMcpServerJSONRequestBody defines body for CreateCustomMcpServer for application/json ContentType.
+type CreateCustomMcpServerJSONRequestBody = CreateCustomMcpServerRequest
+
+// UpdateCustomMcpServerJSONRequestBody defines body for UpdateCustomMcpServer for application/json ContentType.
+type UpdateCustomMcpServerJSONRequestBody = UpdateCustomMcpServerRequest
+
+// SetCustomMcpServerAgentAccessJSONRequestBody defines body for SetCustomMcpServerAgentAccess for application/json ContentType.
+type SetCustomMcpServerAgentAccessJSONRequestBody = SetExternalConnectionAgentAccessRequest
 
 // DecideDecisionJSONRequestBody defines body for DecideDecision for application/json ContentType.
 type DecideDecisionJSONRequestBody = DecisionRequest

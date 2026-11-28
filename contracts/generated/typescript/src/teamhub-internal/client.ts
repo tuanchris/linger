@@ -442,6 +442,37 @@ export function getTeamHubAgentEffectiveResources(options: {
   });
 }
 
+/**
+ * Rechecks the Agent's grant to one custom MCP server and returns the headers
+ * for one relayed request. 404 means the grant is gone; 409 means the server
+ * changed after the Run read its resources.
+ */
+export function issueTeamHubAgentCustomMcpCredential(options: {
+  baseUrl: string;
+  serviceToken: string;
+  agentId: string;
+  customMcpServerId: string;
+  revision: number;
+  signal?: AbortSignal;
+  fetch?: TeamHubAgentCallbackFetch;
+}): Promise<Response> {
+  const url = createTeamHubUrl(options.baseUrl);
+  url.pathname = `${url.pathname.replace(/\/+$/, "")}/v0/agents/${segment(options.agentId)}/custom-mcp-servers/${segment(options.customMcpServerId)}/credentials`;
+  const body: Schemas["AgentCustomMcpCredentialRequest"] = {
+    revision: options.revision,
+  };
+  return (options.fetch ?? globalThis.fetch)(url, {
+    method: "POST",
+    redirect: "error",
+    signal: options.signal,
+    headers: {
+      authorization: `Bearer ${options.serviceToken}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify(body),
+  });
+}
+
 function segment(value: string): string {
   return encodeURIComponent(value);
 }

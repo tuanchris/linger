@@ -93,3 +93,12 @@ components:
           maxItems: 100
           items:
             $ref: "#/components/schemas/AgentEffectiveSkill"
+        custom_mcp_servers:
+          type: array
+          description: >-
+            Custom MCP servers granted to the Agent, sorted by name, without
+            credentials; their ids and revisions are in effective_sha256. An
+            older TeamHub omits the field, which means none.
+          maxItems: 20
+          items:
+            $ref: "./custom-mcp-servers.yaml#/components/schemas/AgentCustomMcpServer"

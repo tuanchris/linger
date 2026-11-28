@@ -925,6 +925,29 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/agents/{agentId}/custom-mcp-servers/{customMcpServerId}/credentials": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        agentId: components["parameters"]["AgentId"];
+        customMcpServerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Recheck the Agent's grant to a custom MCP server and return the headers for one relayed request.
+     * @description Agent Service calls this before every request it relays to the server, so revoking the grant or deleting the server stops the next call. 404 when the grant is gone, 409 when the server changed after the Run's resources were read.
+     */
+    post: operations["issueTeamHubAgentCustomMcpCredential"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/agents/{agentId}/work-items": {
     parameters: {
       query?: never;
@@ -3204,6 +3227,22 @@ export interface components {
         [key: string]: unknown;
       };
     };
+    /** @description Lowercase slug that names the server to Agents; their Runtime shows its tools as mcp__<name>__<tool>. Unique per Account. computer, teamhub and browser are reserved. */
+    CustomMcpServerName: string;
+    /**
+     * Format: uri
+     * @description Streamable HTTP MCP endpoint, http:// or https://. Loopback and private network addresses are allowed; link-local addresses are refused. A Bearer token sent to an http:// endpoint travels unencrypted.
+     */
+    CustomMcpServerUrl: string;
+    /** @description One custom MCP server granted to the Agent, without credentials. Agent Service relays the Runtime's calls to url and fetches the credential for each call, so a revoked grant stops the next call. */
+    AgentCustomMcpServer: {
+      mcp_id: components["schemas"]["Id"];
+      name: components["schemas"]["CustomMcpServerName"];
+      url: components["schemas"]["CustomMcpServerUrl"];
+      tool_names: string[];
+      /** Format: int64 */
+      revision: number;
+    };
     AgentEffectiveResources: {
       /** @description Deterministic digest of the effective Skill set, connected_apps and connected_app_keys; Agent Service compares it at Run boundaries. */
       effective_sha256: string;
@@ -3214,6 +3253,8 @@ export interface components {
       /** @description Sorted keys of every catalog app a Human can connect for Agents, such as linear, with or without a Composio key, so the Agent asks for authorization with teamhub apps connect instead of reaching the app another way. A fixed catalog, so the digest leaves it out; Agent Service renders it again on every Run. */
       connectable_app_keys: string[];
       skills: components["schemas"]["AgentEffectiveSkill"][];
+      /** @description Custom MCP servers granted to the Agent, sorted by name, without credentials; their ids and revisions are in effective_sha256. An older TeamHub omits the field, which means none. */
+      custom_mcp_servers?: components["schemas"]["AgentCustomMcpServer"][];
     };
     ProactiveWindowMessage: {
       id: string;
@@ -3291,6 +3332,16 @@ export interface components {
       agent_last_spoke_at?: string;
       /** @description Tasks this Meta Context coordinates that are running or waiting for an approval, oldest first. */
       tasks: components["schemas"]["TaskProgressTask"][];
+    };
+    AgentCustomMcpCredentialRequest: {
+      /** Format: int64 */
+      revision: number;
+    };
+    AgentCustomMcpCredential: {
+      /** @description HTTP headers to add to the upstream request, such as Authorization. Never log them. */
+      headers: {
+        [key: string]: string;
+      };
     };
     /** @description Opaque pagination cursor. Clients must not parse or modify it. */
     Cursor: string;
@@ -5367,6 +5418,38 @@ export interface operations {
       };
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
+      500: components["responses"]["InternalError"];
+    };
+  };
+  issueTeamHubAgentCustomMcpCredential: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        agentId: components["parameters"]["AgentId"];
+        customMcpServerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentCustomMcpCredentialRequest"];
+      };
+    };
+    responses: {
+      /** @description Headers to add upstream; empty for a server without a token. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentCustomMcpCredential"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
       500: components["responses"]["InternalError"];
     };
   };

@@ -203,14 +203,29 @@ func authorizeAgentResourceRead(ctx context.Context, q *store.Queries, agentID s
 	return registration, nil
 }
 
+// ResourceIdentity resolves the active Agent's Actor and Tenant under the
+// same checks as EffectiveResources.
+func (s *Service) ResourceIdentity(ctx context.Context, agentID string) (actorID, tenantID string, err error) {
+	registration, err := authorizeAgentResourceRead(ctx, store.New(s.pool), agentID)
+	if err != nil {
+		return "", "", err
+	}
+	return registration.ActorID, registration.TenantID, nil
+}
+
 // ConnectedAppKeysFunc lists the keys of the apps with an account granted to
 // the Agent, read in the caller's transaction.
 type ConnectedAppKeysFunc func(ctx context.Context, tx pgx.Tx, agentActorID, tenantID string) ([]string, error)
 
-// EffectiveResources resolves the Skills and Connected Apps an active Agent
-// runs with, including the keys of the apps it holds an account for. Skill set
-// conflicts report skill.ErrConflict or skill.ErrDependency.
-func (s *Service) EffectiveResources(ctx context.Context, agentID string, connectedApps bool, appKeys ConnectedAppKeysFunc) (teamhubinternal.AgentEffectiveResources, error) {
+// CustomMcpServersFunc lists the custom MCP servers granted to the Agent, read
+// in the caller's transaction.
+type CustomMcpServersFunc func(ctx context.Context, tx pgx.Tx, agentActorID, tenantID string) ([]teamhubinternal.AgentCustomMcpServer, error)
+
+// EffectiveResources resolves the Skills, Connected Apps and custom MCP
+// servers an active Agent runs with, including the keys of the apps it holds
+// an account for. Skill set conflicts report skill.ErrConflict or
+// skill.ErrDependency.
+func (s *Service) EffectiveResources(ctx context.Context, agentID string, connectedApps bool, appKeys ConnectedAppKeysFunc, customServers CustomMcpServersFunc) (teamhubinternal.AgentEffectiveResources, error) {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return teamhubinternal.AgentEffectiveResources{}, internal("begin Agent resource read", err)
@@ -238,9 +253,17 @@ func (s *Service) EffectiveResources(ctx context.Context, agentID string, connec
 		slices.Sort(listed)
 		keys = slices.Compact(listed)
 	}
+	servers := []teamhubinternal.AgentCustomMcpServer{}
+	if customServers != nil {
+		if servers, err = customServers(ctx, tx, registration.ActorID, registration.TenantID); err != nil {
+			return teamhubinternal.AgentEffectiveResources{}, internal("list Agent custom MCP servers", err)
+		}
+	}
 	result := teamhubinternal.AgentEffectiveResources{
-		EffectiveSha256: EffectiveResourcesDigest(digest, connectedApps, keys), ConnectedApps: connectedApps,
+		EffectiveSha256:  CustomMcpServersDigest(EffectiveResourcesDigest(digest, connectedApps, keys), servers),
+		ConnectedApps:    connectedApps,
 		ConnectedAppKeys: keys,
+		CustomMcpServers: &servers,
 		Skills:           make([]teamhubinternal.AgentEffectiveSkill, 0, len(items)),
 	}
 	for _, item := range items {

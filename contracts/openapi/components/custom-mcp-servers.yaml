@@ -1,0 +1,168 @@
+components:
+  schemas:
+    CustomMcpServerName:
+      type: string
+      minLength: 1
+      maxLength: 32
+      pattern: "^[a-z0-9][a-z0-9_-]*$"
+      description: >-
+        Lowercase slug that names the server to Agents; their Runtime shows its
+        tools as mcp__<name>__<tool>. Unique per Account. computer, teamhub and
+        browser are reserved.
+    CustomMcpServerUrl:
+      type: string
+      minLength: 1
+      maxLength: 2048
+      format: uri
+      description: >-
+        Streamable HTTP MCP endpoint, http:// or https://. Loopback and private
+        network addresses are allowed; link-local addresses are refused. A
+        Bearer token sent to an http:// endpoint travels unencrypted.
+    CustomMcpTool:
+      type: object
+      additionalProperties: false
+      required: [name, description]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        description:
+          type: string
+          maxLength: 1024
+    CustomMcpServer:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          id,
+          name,
+          url,
+          has_bearer_token,
+          tools,
+          revision,
+          checked_at,
+          created_at,
+        ]
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        name:
+          $ref: "#/components/schemas/CustomMcpServerName"
+        url:
+          $ref: "#/components/schemas/CustomMcpServerUrl"
+        has_bearer_token:
+          type: boolean
+          description: A token is saved; TeamHub never returns it.
+        tools:
+          type: array
+          maxItems: 200
+          description: Tools the server listed at the last check; Agents may call only these.
+          items:
+            $ref: "#/components/schemas/CustomMcpTool"
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+        checked_at:
+          type: string
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+    CustomMcpServerList:
+      type: object
+      additionalProperties: false
+      required: [servers, token_storage_available]
+      properties:
+        servers:
+          type: array
+          items:
+            $ref: "#/components/schemas/CustomMcpServer"
+        token_storage_available:
+          type: boolean
+          description: >-
+            The deployment sets TEAMHUB_SECRET_ENCRYPTION_KEY, so a Bearer
+            token can be saved. Servers without a token work either way.
+    CreateCustomMcpServerRequest:
+      type: object
+      additionalProperties: false
+      required: [name, url]
+      properties:
+        name:
+          $ref: "#/components/schemas/CustomMcpServerName"
+        url:
+          $ref: "#/components/schemas/CustomMcpServerUrl"
+        bearer_token:
+          type: string
+          minLength: 1
+          maxLength: 4096
+    UpdateCustomMcpServerRequest:
+      type: object
+      additionalProperties: false
+      required: [expected_revision]
+      description: >-
+        Omitted fields keep their value. clear_bearer_token removes the saved
+        token and cannot be combined with bearer_token. Every update checks the
+        server again and replaces its tool list.
+      properties:
+        expected_revision:
+          type: integer
+          format: int64
+          minimum: 1
+        name:
+          $ref: "#/components/schemas/CustomMcpServerName"
+        url:
+          $ref: "#/components/schemas/CustomMcpServerUrl"
+        bearer_token:
+          type: string
+          minLength: 1
+          maxLength: 4096
+        clear_bearer_token:
+          type: boolean
+    AgentCustomMcpServer:
+      type: object
+      additionalProperties: false
+      required: [mcp_id, name, url, tool_names, revision]
+      description: >-
+        One custom MCP server granted to the Agent, without credentials. Agent
+        Service relays the Runtime's calls to url and fetches the credential
+        for each call, so a revoked grant stops the next call.
+      properties:
+        mcp_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        name:
+          $ref: "#/components/schemas/CustomMcpServerName"
+        url:
+          $ref: "#/components/schemas/CustomMcpServerUrl"
+        tool_names:
+          type: array
+          maxItems: 200
+          uniqueItems: true
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+    AgentCustomMcpCredentialRequest:
+      type: object
+      additionalProperties: false
+      required: [revision]
+      properties:
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+    AgentCustomMcpCredential:
+      type: object
+      additionalProperties: false
+      required: [headers]
+      properties:
+        headers:
+          type: object
+          description: HTTP headers to add to the upstream request, such as Authorization. Never log them.
+          additionalProperties:
+            type: string

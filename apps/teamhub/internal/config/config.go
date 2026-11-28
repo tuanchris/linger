@@ -107,7 +107,7 @@ type ExternalAppsConfig struct {
 	ComposioEnvironmentKey      string // prefixes each Composio user ID; deployments sharing a Composio project need distinct keys
 	ComposioBaseURL             string // empty is the Composio API; tests point it at a fake provider
 	ComposioAPIKey              string
-	SecretEncryptionKey         string // base64 32-byte key; encrypts the Composio API key saved in the product
+	SecretEncryptionKey         string // base64 32-byte key; encrypts the Composio API key and custom MCP tokens saved in the product
 	MaxRetryAfter               time.Duration
 	AppImportProviderCallBudget int
 }
