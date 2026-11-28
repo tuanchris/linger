@@ -4021,6 +4021,9 @@ type LocalModelDownloadProgress struct {
 	BytesPerSecond *int64 `json:"bytes_per_second,omitempty"`
 	DoneBytes      int64  `json:"done_bytes"`
 
+	// EngineTotalBytes Bytes of the local engine counted inside total_bytes, present while a first custom download also fetches the engine.
+	EngineTotalBytes *int64 `json:"engine_total_bytes,omitempty"`
+
 	// ShardCount Total number of shards in this download.
 	ShardCount *int `json:"shard_count,omitempty"`
 

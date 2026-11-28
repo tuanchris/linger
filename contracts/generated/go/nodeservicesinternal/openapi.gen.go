@@ -1076,6 +1076,24 @@ func (e LocalModelCustomProbeOutcome) Valid() bool {
 	}
 }
 
+// Defines values for LocalModelCustomProbeResponseAccessReason.
+const (
+	LocalModelCustomProbeAccessReasonGated             LocalModelCustomProbeResponseAccessReason = "gated"
+	LocalModelCustomProbeAccessReasonNotFoundOrPrivate LocalModelCustomProbeResponseAccessReason = "not_found_or_private"
+)
+
+// Valid indicates whether the value is a known member of the LocalModelCustomProbeResponseAccessReason enum.
+func (e LocalModelCustomProbeResponseAccessReason) Valid() bool {
+	switch e {
+	case LocalModelCustomProbeAccessReasonGated:
+		return true
+	case LocalModelCustomProbeAccessReasonNotFoundOrPrivate:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for LocalModelCustomRepoFormat.
 const (
 	LocalModelCustomRepoFormatGguf        LocalModelCustomRepoFormat = "gguf"
@@ -2674,8 +2692,11 @@ type LocalModelCustomMmprojCandidate struct {
 
 // LocalModelCustomProbeHost defines model for LocalModelCustomProbeHost.
 type LocalModelCustomProbeHost struct {
-	Arch                 LocalModelCustomProbeHostArch     `json:"arch"`
-	DiskFreeBytes        int64                             `json:"disk_free_bytes"`
+	Arch          LocalModelCustomProbeHostArch `json:"arch"`
+	DiskFreeBytes int64                         `json:"disk_free_bytes"`
+
+	// EngineDownloadBytes Bytes of the local engine the first custom download also fetches, on top of any quant's size and disk check. 0 once the engine is installed; absent when unknown or no engine build fits this host.
+	EngineDownloadBytes  *int64                            `json:"engine_download_bytes,omitempty"`
 	Platform             LocalModelCustomProbeHostPlatform `json:"platform"`
 	PoolHardCeilingBytes *int64                            `json:"pool_hard_ceiling_bytes,omitempty"`
 	PoolSoftBudgetBytes  *int64                            `json:"pool_soft_budget_bytes,omitempty"`
@@ -2730,8 +2751,10 @@ type LocalModelCustomProbeRequest struct {
 
 // LocalModelCustomProbeResponse Classified zero-download probe outcome. Gated repositories return HTTP 200 with outcome gated and hub_http_status (401 or 403) so browser clients never confuse hub authentication with session expiry.
 type LocalModelCustomProbeResponse struct {
-	GgufMeta *LocalModelCustomGgufMeta  `json:"gguf_meta,omitempty"`
-	Host     *LocalModelCustomProbeHost `json:"host,omitempty"`
+	// AccessReason Only with outcome gated. gated: access really is gated. not_found_or_private: the hub answered 401 for the repository's metadata, which it does alike for a private repository and a name that does not exist. Absent from older tools.
+	AccessReason *LocalModelCustomProbeResponseAccessReason `json:"access_reason,omitempty"`
+	GgufMeta     *LocalModelCustomGgufMeta                  `json:"gguf_meta,omitempty"`
+	Host         *LocalModelCustomProbeHost                 `json:"host,omitempty"`
 
 	// Hub Remote model hub hosting a custom repository.
 	Hub                  *LocalModelCustomHub                `json:"hub,omitempty"`
@@ -2749,6 +2772,9 @@ type LocalModelCustomProbeResponse struct {
 	SuggestedSearchQuery *string                             `json:"suggested_search_query,omitempty"`
 	TokenProvided        *bool                               `json:"token_provided,omitempty"`
 }
+
+// LocalModelCustomProbeResponseAccessReason Only with outcome gated. gated: access really is gated. not_found_or_private: the hub answered 401 for the repository's metadata, which it does alike for a private repository and a name that does not exist. Absent from older tools.
+type LocalModelCustomProbeResponseAccessReason string
 
 // LocalModelCustomQuantFile defines model for LocalModelCustomQuantFile.
 type LocalModelCustomQuantFile struct {

@@ -20,7 +20,7 @@ import {
   Shield01Icon,
   SparklesIcon,
 } from "@hugeicons/core-free-icons";
-import { type FormEvent, useState } from "react";
+import { type FormEvent, type ReactNode, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
@@ -38,16 +38,19 @@ import type {
   CustomModelProbeRepo,
   CustomModelProbeResponse,
   CustomModelQuantVariant,
+  CustomModelSearchHub,
   CustomModelSearchResultItem,
   CustomModelSearchWarning,
 } from "./custom-models-queries";
 import {
   type CustomHostHeadroom,
   customModelBadge,
+  downloadEngineBytes,
   evaluatePreflight,
   formatCompactCount,
   parseOmniboxInput,
-  requiredDiskBytes,
+  sortQuantVariantsBySize,
+  variantDiskRequiredBytes,
 } from "./custom-model-rules";
 import { ModelBrandIcon } from "./local-model-brand-icon";
 import { modelErrorCopy } from "./local-models-copy";
@@ -75,6 +78,21 @@ function repoBrandSubject(repo: {
   };
 }
 
+/** A size such as "1 GB" never breaks between the number and the unit. */
+function keepTogether(text: ReactNode) {
+  return <span className="whitespace-nowrap">{text}</span>;
+}
+
+/** Where an `owner/repo` shorthand is probed: "All hubs" probes Hugging Face. */
+export function shorthandProbeHub(hub: CustomModelSearchHub): CustomModelHub {
+  return hub === "all" ? "huggingface" : hub;
+}
+
+/**
+ * The one hub control: it filters search results and decides where an
+ * `owner/repo` shorthand is probed. A pasted URL names its own hub, and the
+ * hint under the input always says where a probe will go.
+ */
 export function OmniboxInput({
   disabled = false,
   host,
@@ -87,19 +105,32 @@ export function OmniboxInput({
 }: {
   disabled?: boolean;
   host: CustomHostHeadroom;
-  hub: CustomModelHub;
+  hub: CustomModelSearchHub;
   inputValue: string;
   loading?: boolean;
-  onChangeHub: (hub: CustomModelHub) => void;
+  onChangeHub: (hub: CustomModelSearchHub) => void;
   onChangeInput: (value: string) => void;
   onSubmit: () => void;
 }) {
   const t = useT();
-  const parsed = parseOmniboxInput(inputValue, hub);
+  const parsed = parseOmniboxInput(inputValue, shorthandProbeHub(hub));
   const isDirectRepo = parsed.mode === "repo";
   const formatSummary = host.supportsMlx
     ? t(cm.formatGgufAndMlx)
     : t(cm.formatGgufOnly);
+  const hubName = (value: CustomModelHub) =>
+    value === "huggingface" ? t(cm.hubHuggingFace) : t(cm.hubModelScope);
+  // A shorthand under "All hubs" is the one case where the probe target is a
+  // choice the user did not make, so the hint says how to change it.
+  const probeHint =
+    isDirectRepo && parsed.repoId && parsed.hub
+      ? t(
+          hub === "all" && !parsed.fromUrl
+            ? cm.probeTargetAllHubsHint
+            : cm.probeTargetHint,
+          { hub: hubName(parsed.hub), repo: parsed.repoId },
+        )
+      : undefined;
 
   function handleFormSubmit(event: FormEvent) {
     event.preventDefault();
@@ -113,34 +144,32 @@ export function OmniboxInput({
         <div
           aria-label={t(cm.hubSourceGroup)}
           className="inline-flex rounded-lg border border-border bg-muted/60 p-0.5"
-          role="group"
+          role="radiogroup"
         >
-          <button
-            className={cn(
-              "rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
-              hub === "huggingface"
-                ? "bg-card text-foreground shadow-outline"
-                : "text-muted-foreground hover:text-foreground",
-            )}
-            disabled={disabled}
-            onClick={() => onChangeHub("huggingface")}
-            type="button"
-          >
-            {t(cm.hubHuggingFace)}
-          </button>
-          <button
-            className={cn(
-              "rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
-              hub === "modelscope"
-                ? "bg-card text-foreground shadow-outline"
-                : "text-muted-foreground hover:text-foreground",
-            )}
-            disabled={disabled}
-            onClick={() => onChangeHub("modelscope")}
-            type="button"
-          >
-            {t(cm.hubModelScope)}
-          </button>
+          {(
+            [
+              { id: "all", label: t(cm.hubAll) },
+              { id: "huggingface", label: t(cm.hubHuggingFace) },
+              { id: "modelscope", label: t(cm.hubModelScope) },
+            ] as const
+          ).map((item) => (
+            <button
+              aria-checked={hub === item.id}
+              className={cn(
+                "rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
+                hub === item.id
+                  ? "bg-card text-foreground shadow-outline"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+              disabled={disabled}
+              key={item.id}
+              onClick={() => onChangeHub(item.id)}
+              role="radio"
+              type="button"
+            >
+              {item.label}
+            </button>
+          ))}
         </div>
 
         <span className="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
@@ -184,11 +213,17 @@ export function OmniboxInput({
           {t(isDirectRepo ? cm.probeAction : cm.searchAction)}
         </Button>
       </div>
+      {probeHint ? (
+        <p className="text-[11px] text-muted-foreground" role="status">
+          {probeHint}
+        </p>
+      ) : null}
     </form>
   );
 }
 
 export function GatedTokenCard({
+  accessReason,
   disabled = false,
   errorMessage,
   httpStatus,
@@ -196,6 +231,8 @@ export function GatedTokenCard({
   onUnlock,
   repo,
 }: {
+  /** The tool's reading of the refusal; absent from older tools. */
+  accessReason?: CustomModelProbeResponse["access_reason"];
   disabled?: boolean;
   errorMessage?: string;
   httpStatus: number;
@@ -207,6 +244,22 @@ export function GatedTokenCard({
   const [token, setToken] = useState("");
   const [emptyError, setEmptyError] = useState(false);
   const tokenPrefix = repo.hub === "huggingface" ? "hf_" : "ms_";
+  // 403 means the hub found the repository and refused this access. For 401
+  // the tool may say which it is; without that, all three stay possible.
+  const copy =
+    httpStatus === 403
+      ? {
+          description: cm.gatedForbiddenDescription,
+          title: cm.gatedForbiddenTitle,
+        }
+      : accessReason === "not_found_or_private"
+        ? {
+            description: cm.gatedNotFoundOrPrivateDescription,
+            title: cm.gatedNotFoundOrPrivateTitle,
+          }
+        : accessReason === "gated"
+          ? { description: cm.gatedOnlyDescription, title: cm.gatedOnlyTitle }
+          : { description: cm.gatedDescription, title: cm.gatedTitle };
   const hubName =
     repo.hub === "huggingface" ? t(cm.hubHuggingFace) : t(cm.hubModelScope);
 
@@ -230,7 +283,7 @@ export function GatedTokenCard({
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             <h4 className="text-sm font-semibold text-foreground">
-              {t(cm.gatedTitle)}
+              {t(copy.title)}
             </h4>
             <span className="rounded-sm bg-card px-1.5 py-0.5 text-[11px] font-medium text-app-warning shadow-outline">
               {t(cm.gatedHttpBadge, { status: httpStatus })}
@@ -238,7 +291,7 @@ export function GatedTokenCard({
           </div>
           <p className="mt-1 text-xs text-muted-foreground">
             <RichMessage
-              message={cm.gatedDescription}
+              message={copy.description}
               tags={{
                 repo: (text) => (
                   <span className="font-medium text-foreground">{text}</span>
@@ -608,7 +661,7 @@ export function PreflightPanel({
   const [shardsExpanded, setShardsExpanded] = useState(false);
 
   const repo = probe.repo;
-  const variants = probe.quant_variants ?? [];
+  const variants = sortQuantVariantsBySize(probe.quant_variants ?? []);
   const selectedQuant =
     variants.find((q) => q.id === selectedQuantId) ?? variants[0];
 
@@ -786,6 +839,24 @@ export function PreflightPanel({
               })}
             </p>
           ) : null}
+          {host.engineDownloadBytes > 0 ? (
+            <p className="mt-1.5 flex items-center gap-1.5 rounded-md bg-muted/70 px-2 py-1 text-[11px] text-foreground tabular-nums">
+              <Icon
+                className="shrink-0"
+                icon={InformationCircleIcon}
+                size={13}
+              />
+              <span>
+                <RichMessage
+                  message={cm.engineIncludedNote}
+                  tags={{ size: keepTogether }}
+                  values={{
+                    size: formatGigabytes(host.engineDownloadBytes, t),
+                  }}
+                />
+              </span>
+            </p>
+          ) : null}
           {selectedQuant.mmproj_file ? (
             <p className="mt-1.5 flex items-center gap-1.5 rounded-md bg-muted/70 px-2 py-1 text-[11px] text-foreground">
               <Icon
@@ -848,17 +919,22 @@ export function PreflightPanel({
                           </span>
                         ) : null}
                       </div>
-                      <span className="text-[11px] tabular-nums text-muted-foreground">
-                        {t(cm.quantOptionMeta, {
-                          memory: formatGigabytes(
-                            varCheck.estimatedMemoryBytes,
-                            t,
-                          ),
-                          size: formatGigabytes(
-                            variant.total_download_bytes,
-                            t,
-                          ),
-                        })}
+                      {/* Size and memory each stay on one line; a narrow
+                          chip wraps between them, never inside a unit. */}
+                      <span className="flex flex-wrap gap-x-1 text-[11px] tabular-nums text-muted-foreground">
+                        {/* MB below 1 GB, so neighbouring small quants
+                            read as different sizes. */}
+                        <span className="whitespace-nowrap">
+                          {formatBytes(variant.total_download_bytes)} ·
+                        </span>
+                        <span className="whitespace-nowrap">
+                          {t(cm.quantOptionMemory, {
+                            memory: formatGigabytes(
+                              varCheck.estimatedMemoryBytes,
+                              t,
+                            ),
+                          })}
+                        </span>
                       </span>
                     </div>
                     <span
@@ -931,28 +1007,36 @@ export function PreflightPanel({
                 />
               </p>
               {assessment.smallerDiskFitQuant ? (
-                <Button
-                  onClick={() =>
-                    onSelectQuant(assessment.smallerDiskFitQuant!.id)
-                  }
-                  size="compact"
-                  tone="primary"
-                >
-                  {t(cm.switchSmallerQuant, {
-                    label: assessment.smallerDiskFitQuant.label,
-                    required: formatGigabytes(
-                      assessment.smallerDiskFitQuant.disk_required_bytes ||
-                        requiredDiskBytes(
-                          assessment.smallerDiskFitQuant.total_download_bytes,
+                // The sizes sit beside the button, not in it: a compact
+                // button is one line and would overflow with them.
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                  <Button
+                    onClick={() =>
+                      onSelectQuant(assessment.smallerDiskFitQuant!.id)
+                    }
+                    size="compact"
+                    tone="primary"
+                  >
+                    {t(cm.switchSmallerQuant, {
+                      label: assessment.smallerDiskFitQuant.label,
+                    })}
+                  </Button>
+                  <span className="text-muted-foreground tabular-nums">
+                    {t(cm.switchSmallerQuantDetail, {
+                      required: formatGigabytes(
+                        variantDiskRequiredBytes(
+                          assessment.smallerDiskFitQuant,
+                          host,
                         ),
-                      t,
-                    ),
-                    size: formatGigabytes(
-                      assessment.smallerDiskFitQuant.total_download_bytes,
-                      t,
-                    ),
-                  })}
-                </Button>
+                        t,
+                      ),
+                      size: formatGigabytes(
+                        assessment.smallerDiskFitQuant.total_download_bytes,
+                        t,
+                      ),
+                    })}
+                  </span>
+                </div>
               ) : (
                 <p className="text-muted-foreground">
                   {t(cm.freeDiskNeeded, {
@@ -1118,7 +1202,8 @@ export function PreflightPanel({
                 : t(cm.downloadInstallCta, {
                     label: selectedQuant.label,
                     size: formatGigabytes(
-                      selectedQuant.total_download_bytes,
+                      selectedQuant.total_download_bytes +
+                        host.engineDownloadBytes,
                       t,
                     ),
                   })}
@@ -1236,6 +1321,7 @@ export function ActiveDownloadCard({
   const totalBytes = progress?.total_bytes ?? model.download_bytes;
   const shardCount = progress?.shard_count ?? model.custom?.shard_count ?? 1;
   const shardIndex = progress?.shard_index ?? 1;
+  const engineBytes = downloadEngineBytes(model);
   const speed =
     progress?.bytes_per_second && progress.bytes_per_second > 0
       ? `${formatBytes(progress.bytes_per_second)}/s`
@@ -1282,6 +1368,15 @@ export function ActiveDownloadCard({
           style={{ width: `${percent}%` }}
         />
       </div>
+      {engineBytes ? (
+        <p className="mt-1.5 text-[11px] text-muted-foreground tabular-nums">
+          <RichMessage
+            message={cm.engineIncludedNote}
+            tags={{ size: keepTogether }}
+            values={{ size: formatGigabytes(engineBytes, t) }}
+          />
+        </p>
+      ) : null}
       <div className="mt-1.5 flex items-center justify-between text-[11px] text-muted-foreground">
         <span>{t(cm.resumableHint)}</span>
         <span className="font-medium tabular-nums text-foreground">

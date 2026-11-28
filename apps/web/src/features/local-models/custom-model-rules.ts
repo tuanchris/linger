@@ -26,6 +26,8 @@ export type CustomModelBadge = "untested" | "verified" | "failed";
 
 export interface ParsedOmniboxInput {
   fileName?: string;
+  /** True when a pasted URL named the hub; false for an `owner/repo` shorthand. */
+  fromUrl?: boolean;
   hub?: CustomModelHub;
   mode: "empty" | "repo" | "search";
   query: string;
@@ -52,6 +54,7 @@ export function parseOmniboxInput(
   if (hfMatch?.[1]) {
     return {
       fileName: hfMatch[3],
+      fromUrl: true,
       hub: "huggingface",
       mode: "repo",
       query: trimmed,
@@ -66,6 +69,7 @@ export function parseOmniboxInput(
   if (msMatch?.[1]) {
     return {
       fileName: msMatch[3],
+      fromUrl: true,
       hub: "modelscope",
       mode: "repo",
       query: trimmed,
@@ -77,6 +81,7 @@ export function parseOmniboxInput(
   const shorthandMatch = trimmed.match(/^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)$/);
   if (shorthandMatch?.[1]) {
     return {
+      fromUrl: false,
       hub: activeHub,
       mode: "repo",
       query: trimmed,
@@ -91,6 +96,11 @@ export interface CustomHostHeadroom {
   activeCuratedModel?: LocalModel;
   arch?: LocalModelHost["arch"];
   diskFreeBytes: number;
+  /**
+   * Local engine bytes the first custom download also fetches; 0 when the
+   * engine is installed or the tool does not say. The disk check adds them.
+   */
+  engineDownloadBytes: number;
   maxUsableMemoryBytes: number;
   platform?: LocalModelHost["platform"];
   platformLabel: string;
@@ -138,6 +148,7 @@ export function deriveCustomHostHeadroom(
     activeCuratedModel,
     arch: probeHost?.arch ?? host?.arch,
     diskFreeBytes,
+    engineDownloadBytes: probeHost?.engine_download_bytes ?? 0,
     maxUsableMemoryBytes,
     platform: probeHost?.platform ?? host?.platform,
     platformLabel,
@@ -164,10 +175,16 @@ export function estimateMemoryBytes(
   );
 }
 
-function variantDiskRequiredBytes(variant: CustomModelQuantVariant): number {
-  return variant.disk_required_bytes > 0
-    ? variant.disk_required_bytes
-    : requiredDiskBytes(variant.total_download_bytes);
+/** Disk a quant needs, plus the local engine when this download fetches it too. */
+export function variantDiskRequiredBytes(
+  variant: CustomModelQuantVariant,
+  host: CustomHostHeadroom,
+): number {
+  const weights =
+    variant.disk_required_bytes > 0
+      ? variant.disk_required_bytes
+      : requiredDiskBytes(variant.total_download_bytes);
+  return weights + host.engineDownloadBytes;
 }
 
 function variantEstimatedMemoryBytes(variant: CustomModelQuantVariant): number {
@@ -212,7 +229,7 @@ export function evaluatePreflight(input: {
     selectedQuant,
   } = input;
 
-  const diskReq = variantDiskRequiredBytes(selectedQuant);
+  const diskReq = variantDiskRequiredBytes(selectedQuant, host);
   const diskOk =
     host.diskFreeBytes > 0
       ? diskReq <= host.diskFreeBytes
@@ -229,7 +246,7 @@ export function evaluatePreflight(input: {
   const smallerDiskFitQuant =
     quantVariants
       .filter((candidate) => {
-        const req = variantDiskRequiredBytes(candidate);
+        const req = variantDiskRequiredBytes(candidate, host);
         return (
           candidate.id !== selectedQuant.id &&
           (host.diskFreeBytes > 0
@@ -248,7 +265,7 @@ export function evaluatePreflight(input: {
           candidate.total_download_bytes >= selectedQuant.total_download_bytes
         )
           return false;
-        const req = variantDiskRequiredBytes(candidate);
+        const req = variantDiskRequiredBytes(candidate, host);
         const fitsDisk =
           host.diskFreeBytes > 0
             ? req <= host.diskFreeBytes
@@ -348,7 +365,7 @@ export function selectSweetSpotQuant(
 
   const diskFitting = variants.filter((v) =>
     host.diskFreeBytes > 0
-      ? variantDiskRequiredBytes(v) <= host.diskFreeBytes
+      ? variantDiskRequiredBytes(v, host) <= host.diskFreeBytes
       : v.disk_ok,
   );
   const comfortable = diskFitting
@@ -384,6 +401,17 @@ export function customModelBadge(model: LocalModel): CustomModelBadge {
   return "untested";
 }
 
+/** Quant variants smallest download first, ties by label, so the grid reads in order. */
+export function sortQuantVariantsBySize(
+  variants: readonly CustomModelQuantVariant[],
+): CustomModelQuantVariant[] {
+  return [...variants].sort(
+    (left, right) =>
+      left.total_download_bytes - right.total_download_bytes ||
+      left.label.localeCompare(right.label),
+  );
+}
+
 /**
  * Installed custom models on disk. A download in progress or one that stopped
  * with its partial is not installed: probing the repository again resumes it.
@@ -396,6 +424,28 @@ export function installedCustomModels(view: LocalModelsView): LocalModelView[] {
       entry.model.state !== "downloading" &&
       !downloadStopped(entry.model),
   );
+}
+
+/** Below this, extra bytes in a download are checksum or metadata files, not an engine. */
+const ENGINE_FALLBACK_MIN_BYTES = 64 * 1024 * 1024;
+
+/**
+ * Local engine bytes inside a running custom download: the tool's count when
+ * it sends one, else (older tools) whatever the total holds beyond the model's
+ * own files, since only the first custom download adds the engine.
+ */
+export function downloadEngineBytes(model: LocalModel): number | undefined {
+  const progress = model.download;
+  if (!progress) return undefined;
+  if (progress.engine_total_bytes !== undefined) {
+    return progress.engine_total_bytes > 0
+      ? progress.engine_total_bytes
+      : undefined;
+  }
+  const extra = progress.total_bytes - model.download_bytes;
+  return model.download_bytes > 0 && extra >= ENGINE_FALLBACK_MIN_BYTES
+    ? extra
+    : undefined;
 }
 
 /** Custom downloads that stopped and kept their partial files. */

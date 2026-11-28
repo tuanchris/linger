@@ -21,6 +21,7 @@ import {
   InstalledCustomModelCard,
   StoppedDownloadCard,
   OmniboxInput,
+  shorthandProbeHub,
   PreflightPanel,
   SearchResultsList,
 } from "./custom-model-blocks";
@@ -116,10 +117,11 @@ export function CustomModelHubTab({
   const readOnly = !view.viewer_is_owner;
   const canManage = !offline && !readOnly;
 
-  const [hubFilter, setHubFilter] = useState<CustomModelSearchHub>("all");
+  // One hub choice filters search and picks where an owner/repo shorthand is
+  // probed; see OmniboxInput.
+  const [hub, setHub] = useState<CustomModelSearchHub>("all");
   const [formatFilter, setFormatFilter] =
     useState<CustomModelSearchFormat>("compatible");
-  const [omniboxHub, setOmniboxHub] = useState<CustomModelHub>("huggingface");
   const [omniboxInput, setOmniboxInput] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
   const [activeProbe, setActiveProbe] = useState<ActiveProbe | null>(null);
@@ -160,7 +162,7 @@ export function CustomModelHubTab({
   const search = useQuery({
     ...customModelSearchQueryOptions(client, tenantId, computerId, {
       format: effectiveFormatFilter,
-      hub: hubFilter,
+      hub,
       limit: 20,
       query: searchQuery,
     }),
@@ -377,18 +379,16 @@ export function CustomModelHubTab({
   }
 
   function handleOmniboxSubmit() {
-    const parsed = parseOmniboxInput(omniboxInput, omniboxHub);
+    const parsed = parseOmniboxInput(omniboxInput, shorthandProbeHub(hub));
     setCancelNotice(null);
     if (parsed.mode === "empty") {
       setSearchQuery("");
       return;
     }
     if (parsed.mode === "repo" && parsed.repoId) {
-      const nextHub = parsed.hub ?? omniboxHub;
-      setOmniboxHub(nextHub);
       runProbe({
         fileName: parsed.fileName,
-        hub: nextHub,
+        hub: parsed.hub ?? shorthandProbeHub(hub),
         revision: parsed.revision,
         target: parsed.repoId,
       });
@@ -398,7 +398,6 @@ export function CustomModelHubTab({
   }
 
   function handleSelectRepo(item: CustomModelSearchResultItem) {
-    setOmniboxHub(item.hub);
     setOmniboxInput(item.url || item.repo_id);
     setCancelNotice(null);
     runProbe({
@@ -409,7 +408,7 @@ export function CustomModelHubTab({
 
   function handleSearchGguf(query: string) {
     setOmniboxInput(query);
-    setHubFilter("all");
+    setHub("all");
     setFormatFilter("gguf");
     setSearchQuery(query);
   }
@@ -599,44 +598,16 @@ export function CustomModelHubTab({
             <OmniboxInput
               disabled={!canManage}
               host={baseHost}
-              hub={omniboxHub}
+              hub={hub}
               inputValue={omniboxInput}
               loading={probeMutation.isPending}
-              onChangeHub={(nextHub) => {
-                setOmniboxHub(nextHub);
-                setHubFilter(nextHub);
-              }}
+              onChangeHub={setHub}
               onChangeInput={setOmniboxInput}
               onSubmit={handleOmniboxSubmit}
             />
 
-            {/* Hub & Platform-aware Format filters */}
-            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2.5 text-xs">
-              <div className="flex flex-wrap items-center gap-1">
-                {(
-                  [
-                    { id: "all", label: t(cm.hubAll) },
-                    { id: "huggingface", label: t(cm.hubHuggingFace) },
-                    { id: "modelscope", label: t(cm.hubModelScope) },
-                  ] as const
-                ).map((item) => (
-                  <button
-                    className={cn(
-                      "rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-50",
-                      hubFilter === item.id
-                        ? "bg-foreground text-background"
-                        : "bg-muted text-muted-foreground hover:text-foreground",
-                    )}
-                    disabled={!canManage}
-                    key={item.id}
-                    onClick={() => setHubFilter(item.id)}
-                    type="button"
-                  >
-                    {item.label}
-                  </button>
-                ))}
-              </div>
-
+            {/* Platform-aware format filter */}
+            <div className="mt-3 flex flex-wrap items-center justify-end gap-2 border-t border-border pt-2.5 text-xs">
               <div className="flex flex-wrap items-center gap-1">
                 <Icon
                   className="text-muted-foreground"
@@ -858,6 +829,7 @@ export function CustomModelHubTab({
           ) : activeProbe?.response.outcome === "gated" &&
             activeProbe.response.repo ? (
             <GatedTokenCard
+              accessReason={activeProbe.response.access_reason}
               disabled={!canManage}
               errorMessage={activeProbe.tokenError}
               httpStatus={activeProbe.response.hub_http_status ?? 401}

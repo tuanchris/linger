@@ -2072,6 +2072,10 @@ export interface LocalModelDownloadProgress {
    * Total shard count for sharded custom downloads. Sent only when runner.welcome service_features names local_models_custom.
    */
   shard_count?: number;
+  /**
+   * Engine bytes counted inside total_bytes while a first custom download also fetches the local engine. Sent only when runner.welcome service_features names local_models_custom.
+   */
+  engine_total_bytes?: number;
 }
 /**
  * Present only while loaded.
@@ -3088,6 +3092,7 @@ export interface LocalModelCustomProbeResult {
   quant_variants?: LocalModelCustomQuantVariant[];
   hub_http_status?: number;
   token_provided?: boolean;
+  access_reason?: "gated" | "not_found_or_private";
   reason?: "raw_safetensors" | "mlx_unsupported" | "no_runnable_files";
   suggested_search_query?: string;
   hub?: LocalModelCustomHub;
@@ -3163,6 +3168,7 @@ export interface LocalModelCustomProbeHost {
   pool_total_bytes?: NonNegativeInteger;
   pool_soft_budget_bytes?: NonNegativeInteger;
   pool_hard_ceiling_bytes?: NonNegativeInteger;
+  engine_download_bytes?: NonNegativeInteger;
 }
 export interface LocalModelCustomMmprojCandidate {
   path: string;

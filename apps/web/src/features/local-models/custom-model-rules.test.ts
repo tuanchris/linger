@@ -7,6 +7,7 @@ import {
   activeCustomDownload,
   customModelBadge,
   deriveCustomHostHeadroom,
+  downloadEngineBytes,
   estimateMemoryBytes,
   evaluatePreflight,
   formatCompactCount,
@@ -15,6 +16,7 @@ import {
   parseOmniboxInput,
   requiredDiskBytes,
   selectSweetSpotQuant,
+  sortQuantVariantsBySize,
 } from "./custom-model-rules";
 import {
   gb,
@@ -54,6 +56,34 @@ function makeVariant(
 }
 
 describe("custom-model-rules", () => {
+  it("sorts quants by download size, then label", () => {
+    const sorted = sortQuantVariantsBySize([
+      makeVariant({ id: "q8", label: "Q8_0", total_download_bytes: gb(8) }),
+      makeVariant({ id: "q2b", label: "Q2_K_S", total_download_bytes: gb(2) }),
+      makeVariant({ id: "q2a", label: "Q2_K", total_download_bytes: gb(2) }),
+      makeVariant({ id: "q4", label: "Q4_K_M", total_download_bytes: gb(4) }),
+    ]);
+    expect(sorted.map((variant) => variant.id)).toEqual([
+      "q2a",
+      "q2b",
+      "q4",
+      "q8",
+    ]);
+  });
+
+  it("tells a URL-named hub from a shorthand that takes the chosen hub", () => {
+    expect(
+      parseOmniboxInput(
+        "https://modelscope.cn/models/Qwen/Qwen2.5-32B-Instruct-GGUF",
+        "huggingface",
+      ),
+    ).toMatchObject({ fromUrl: true, hub: "modelscope" });
+    expect(parseOmniboxInput("Qwen/Qwen2.5-32B", "huggingface")).toMatchObject({
+      fromUrl: false,
+      hub: "huggingface",
+    });
+  });
+
   it("parses HF URLs, blob/resolve file URLs, ModelScope URLs, owner/repo shorthand, and keyword queries", () => {
     expect(
       parseOmniboxInput(
@@ -134,6 +164,97 @@ describe("custom-model-rules", () => {
     expect(probedHeadroom.maxUsableMemoryBytes).toBe(gb(12.8));
     expect(probedHeadroom.softMemoryBudgetBytes).toBe(gb(10));
     expect(probedHeadroom.supportsMlx).toBe(true);
+  });
+
+  it("adds the first-install engine to the disk a quant needs", () => {
+    const probe = {
+      arch: "x86_64" as const,
+      disk_free_bytes: gb(5.2),
+      platform: "linux" as const,
+      pool_hard_ceiling_bytes: gb(16),
+      supported_formats: ["gguf" as const],
+    };
+    const q2 = makeVariant({
+      id: "Q2_K",
+      label: "Q2_K",
+      weights_bytes: gb(4.4),
+    });
+
+    // Older tools say nothing about the engine: only the quant counts.
+    const withoutEngine = deriveCustomHostHeadroom(labView(), probe);
+    expect(withoutEngine.engineDownloadBytes).toBe(0);
+    expect(
+      evaluatePreflight({
+        host: withoutEngine,
+        quantVariants: [q2],
+        selectedQuant: q2,
+      }).diskOk,
+    ).toBe(true);
+
+    const withEngine = deriveCustomHostHeadroom(labView(), {
+      ...probe,
+      engine_download_bytes: gb(1),
+    });
+    const assessment = evaluatePreflight({
+      host: withEngine,
+      quantVariants: [q2],
+      selectedQuant: q2,
+    });
+    expect(assessment.diskRequiredBytes).toBe(
+      requiredDiskBytes(gb(4.4)) + gb(1),
+    );
+    expect(assessment.diskOk).toBe(false);
+  });
+
+  it("reads engine bytes in a download from the tool, else from the extra total", () => {
+    const base = localModel({
+      download_bytes: gb(0.5),
+      id: "custom.hf.qwen--q:q4_k_m",
+      name: "Qwen",
+      origin: "custom",
+      state: "downloading",
+    });
+    expect(
+      downloadEngineBytes({
+        ...base,
+        download: {
+          done_bytes: 0,
+          engine_total_bytes: gb(1),
+          step: "download",
+          total_bytes: gb(1.5),
+        },
+      }),
+    ).toBe(gb(1));
+    // The tool says the engine is not part of this download.
+    expect(
+      downloadEngineBytes({
+        ...base,
+        download: {
+          done_bytes: 0,
+          engine_total_bytes: 0,
+          step: "download",
+          total_bytes: gb(1.5),
+        },
+      }),
+    ).toBeUndefined();
+    // Older tools: the total holds more than the model's own files.
+    expect(
+      downloadEngineBytes({
+        ...base,
+        download: { done_bytes: 0, step: "download", total_bytes: gb(1.5) },
+      }),
+    ).toBe(gb(1));
+    // A few extra megabytes are checksums, not an engine.
+    expect(
+      downloadEngineBytes({
+        ...base,
+        download: {
+          done_bytes: 0,
+          step: "download",
+          total_bytes: gb(0.5) + 1024 * 1024,
+        },
+      }),
+    ).toBeUndefined();
   });
 
   it("enforces 1.1x disk hard-stop and recommends a smaller disk-fitting quant", () => {

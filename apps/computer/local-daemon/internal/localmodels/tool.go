@@ -1244,6 +1244,11 @@ func sanitizeCustomProbeResult(result wire.LocalModelCustomProbeResult, token st
 	if result.HubHTTPStatus != nil && (*result.HubHTTPStatus < 400 || *result.HubHTTPStatus > 499) {
 		result.HubHTTPStatus = nil
 	}
+	// access_reason only qualifies a gated outcome; an unknown value from a
+	// newer tool reads as absent, which clients treat as "any of the three".
+	if result.Outcome != "gated" || !slices.Contains([]string{"gated", "not_found_or_private"}, result.AccessReason) {
+		result.AccessReason = ""
+	}
 	if result.Repo != nil {
 		repo := *result.Repo
 		repo.RepoID = clip(strings.TrimSpace(repo.RepoID), 256)

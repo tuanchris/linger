@@ -404,7 +404,10 @@ downloaded model that Run's Agent names.
   is stripped otherwise. `load` commands may carry `force: true` (passed to
   `localmodels library load --force`).
   Custom hub models (`origin`, `custom`, `verification`, `download.shard_index`,
-  `download.shard_count`, `engine: "mlx"`, `host.supported_formats`, and
+  `download.shard_count`, `download.engine_total_bytes` (the local engine
+  bytes inside `total_bytes` on a first custom download, from the tool's
+  `engine_total` progress field or status row), `engine: "mlx"`,
+  `host.supported_formats`, and
   hub/verification error codes) are sent only when `runner.welcome`'s
   `service_features` names `local_models_custom` (Computer 0.71.0 or later) and
   are stripped/downgraded otherwise. Custom `search`, `probe`, and

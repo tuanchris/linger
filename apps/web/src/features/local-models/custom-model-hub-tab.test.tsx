@@ -5,13 +5,14 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { Suspense } from "react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
-import { resetLanguageForTest } from "@/i18n/language";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
@@ -403,6 +404,246 @@ describe("Custom Model Hub Tab (Variant C)", () => {
     });
   });
 
+  it("offers one hub control that filters search and picks the shorthand probe hub", async () => {
+    const searchBodies: unknown[] = [];
+    const { probes } = renderCustomPage({
+      initialPath: `/t/${tenantId}/settings/models?computer=computer-mac&tab=custom`,
+      onSearch: (body) => {
+        searchBodies.push(body);
+        return Response.json(searchFixture());
+      },
+    });
+
+    const hubControl = await screen.findByRole("radiogroup", {
+      name: "Model hub source",
+    });
+    expect(
+      within(hubControl)
+        .getAllByRole("radio")
+        .map((radio) => radio.textContent),
+    ).toEqual(["All hubs", "Hugging Face", "ModelScope"]);
+    // No second hub picker elsewhere on the tab.
+    expect(screen.queryByRole("button", { name: "ModelScope" })).toBeNull();
+
+    // Under All hubs, a shorthand goes to Hugging Face and says how to change it.
+    const input = screen.getByRole("textbox", {
+      name: "Custom model URL or search query",
+    });
+    fireEvent.change(input, {
+      target: { value: "Qwen/Qwen2.5-7B-Instruct-GGUF" },
+    });
+    expect(
+      screen.getByText(
+        "Probes Qwen/Qwen2.5-7B-Instruct-GGUF on Hugging Face. Choose ModelScope above to look there instead.",
+      ),
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Probe" }));
+    await waitFor(() => expect(probes).toHaveLength(1));
+    expect(probes[0]).toMatchObject({ hub: "huggingface" });
+
+    // Choosing ModelScope filters search and moves the shorthand probe there.
+    fireEvent.click(
+      within(hubControl).getByRole("radio", { name: "ModelScope" }),
+    );
+    await waitFor(() =>
+      expect(searchBodies.at(-1)).toMatchObject({ hub: "modelscope" }),
+    );
+    expect(
+      screen.getByText("Probes Qwen/Qwen2.5-7B-Instruct-GGUF on ModelScope."),
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Probe" }));
+    await waitFor(() => expect(probes).toHaveLength(2));
+    expect(probes[1]).toMatchObject({ hub: "modelscope" });
+
+    // A pasted URL names its own hub whatever the control says.
+    fireEvent.change(input, {
+      target: {
+        value: "https://huggingface.co/bartowski/Qwen2.5-7B-Instruct-GGUF",
+      },
+    });
+    expect(
+      screen.getByText(
+        "Probes bartowski/Qwen2.5-7B-Instruct-GGUF on Hugging Face.",
+      ),
+    ).toBeVisible();
+  });
+
+  it("names private, gated, and misspelled repositories alike for HTTP 401, and restricted access for 403", async () => {
+    let status = 401;
+    let accessReason: "gated" | "not_found_or_private" | undefined;
+    renderCustomPage({
+      initialPath: `/t/${tenantId}/settings/models?computer=computer-mac&tab=custom`,
+      onProbe: () =>
+        Response.json({
+          ...(accessReason ? { access_reason: accessReason } : {}),
+          hub_http_status: status,
+          outcome: "gated",
+          repo: {
+            hub: "huggingface",
+            repo_id: "someone/misspelled-repo",
+            url: "https://huggingface.co/someone/misspelled-repo",
+          },
+          token_provided: false,
+        }),
+    });
+    const input = await screen.findByRole("textbox", {
+      name: "Custom model URL or search query",
+    });
+    fireEvent.change(input, { target: { value: "someone/misspelled-repo" } });
+    fireEvent.click(screen.getByRole("button", { name: "Probe" }));
+
+    expect(
+      await screen.findByRole("heading", {
+        name: "Private, gated, or not found",
+      }),
+    ).toBeVisible();
+    expect(screen.getByText(/the name may be misspelled/)).toBeVisible();
+
+    status = 403;
+    fireEvent.click(screen.getByRole("button", { name: "Probe" }));
+    expect(
+      await screen.findByRole("heading", { name: "Access restricted" }),
+    ).toBeVisible();
+
+    // Newer tools say which a 401 was.
+    status = 401;
+    accessReason = "not_found_or_private";
+    fireEvent.click(screen.getByRole("button", { name: "Probe" }));
+    expect(
+      await screen.findByRole("heading", { name: "Private or not found" }),
+    ).toBeVisible();
+    accessReason = "gated";
+    fireEvent.click(screen.getByRole("button", { name: "Probe" }));
+    expect(
+      await screen.findByRole("heading", { name: "Gated repository" }),
+    ).toBeVisible();
+  });
+
+  it("lists quants smallest first and keeps a smaller-quant switch readable", async () => {
+    const big = (id: string, gbSize: number) => ({
+      ...readyProbeFixture().quant_variants![0]!,
+      custom_model_id: `custom.hf.bartowski--qwen2.5-7b-instruct-gguf:${id}`,
+      disk_ok: gbSize < 100,
+      disk_required_bytes: gb(gbSize * 1.1),
+      id,
+      label: id,
+      quant: id,
+      total_download_bytes: gb(gbSize),
+      weights_bytes: gb(gbSize),
+    });
+    renderCustomPage({
+      initialPath: `/t/${tenantId}/settings/models?computer=computer-mac&tab=custom`,
+      onProbe: () =>
+        Response.json(
+          readyProbeFixture({
+            quant_variants: [
+              big("Q8_0", 150),
+              big("Q2_K", 3),
+              big("Q4_K_M", 5),
+              big("IQ1_S", 0.42),
+            ],
+            recommended_variant_id: "Q8_0",
+            selected_quant_id: "Q8_0",
+          }),
+        ),
+    });
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: /^bartowski\/Qwen2\.5-7B-Instruct-GGUF/i,
+      }),
+    );
+    const grid = (await screen.findByText(/Select quantization/i))
+      .parentElement!;
+    const labels = within(grid)
+      .getAllByRole("button")
+      .map((button) => button.querySelector(".truncate")?.textContent);
+    expect(labels).toEqual(["IQ1_S", "Q2_K", "Q4_K_M", "Q8_0"]);
+    // Below 1 GB the size reads in MB, so small quants don't all say "0.4 GB".
+    expect(within(grid).getByText(/^430\.1 MB/)).toBeVisible();
+    // Memory sits in its own unbreakable span instead of one wrapped string.
+    expect(within(grid).getAllByText(/^~.* RAM$/)).toHaveLength(4);
+
+    fireEvent.click(within(grid).getByRole("button", { name: /^Q8_0/ }));
+    const switchButton = await screen.findByRole("button", {
+      name: "Switch to Q4_K_M",
+    });
+    expect(switchButton.parentElement).toHaveTextContent(
+      /download · needs .* free/,
+    );
+  });
+
+  it("points the zh-CN catalog heading at the repositories on the left", async () => {
+    await setLanguage("zh-CN");
+    renderCustomPage({
+      initialPath: `/t/${tenantId}/settings/models?computer=computer-mac&tab=custom`,
+    });
+    // "\u793e\u533a\u4ed3\u5e93" is the heading's start, "\u5de6\u4fa7" left, "\u53f3\u4fa7" right.
+    const heading = await screen.findByRole("heading", {
+      name: /\u793e\u533a\u4ed3\u5e93/,
+    });
+    expect(heading).toHaveTextContent("\u5de6\u4fa7");
+    expect(heading).not.toHaveTextContent("\u53f3\u4fa7");
+  });
+
+  it("shows the first-install engine in the preflight and while downloading", async () => {
+    const downloading = modelView(
+      localModel({
+        custom: {
+          format: "gguf",
+          hub: "huggingface",
+          repo_id: "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
+          shard_count: 1,
+          standby_on_restart: true,
+          variant_id: "q4_k_m",
+        },
+        download: {
+          done_bytes: gb(0.2),
+          engine_total_bytes: gb(1),
+          step: "download",
+          total_bytes: gb(1.5),
+        },
+        download_bytes: gb(0.5),
+        id: "custom.hf.qwen--qwen2.5-0.5b-instruct-gguf:q4_k_m",
+        name: "Qwen2.5-0.5B-Instruct-GGUF",
+        origin: "custom",
+        quant: "q4_k_m",
+        state: "downloading",
+      }),
+    );
+    const probe = readyProbeFixture();
+    renderCustomPage({
+      initialPath: `/t/${tenantId}/settings/models?computer=computer-mac&tab=custom`,
+      onProbe: () =>
+        Response.json({
+          ...probe,
+          host: { ...probe.host!, engine_download_bytes: gb(1) },
+        }),
+      view: macView({ models: [...macView().models, downloading] }),
+    });
+
+    const cardNote = await screen.findByText(/Includes the local engine/);
+    expect(cardNote).toHaveTextContent(
+      "Includes the local engine (first install only): 1 GB",
+    );
+    // The size never breaks between number and unit.
+    expect(within(cardNote).getByText("1 GB")).toHaveClass("whitespace-nowrap");
+
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: /^bartowski\/Qwen2\.5-7B-Instruct-GGUF/i,
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.getAllByText(/Includes the local engine/)).toHaveLength(2),
+    );
+    // The button names what the click will download, engine included.
+    expect(
+      screen.getByRole("button", {
+        name: /Download & Install Q4_K_M \(5\.7 GB\)/,
+      }),
+    ).toBeInTheDocument();
+  });
+
   it("brings the inspector into view when a probe returns", async () => {
     const scrolled: Element[] = [];
     const scrollIntoView = vi
@@ -683,7 +924,7 @@ describe("Custom Model Hub Tab (Variant C)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Probe" }));
 
     expect(
-      await screen.findByText("Gated or Private Repository"),
+      await screen.findByText("Private, gated, or not found"),
     ).toBeVisible();
     // Production UI must never include a demo token button.
     expect(screen.queryByRole("button", { name: /demo token/i })).toBeNull();

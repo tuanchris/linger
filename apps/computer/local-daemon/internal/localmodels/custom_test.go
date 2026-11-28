@@ -180,6 +180,25 @@ func TestApplyProgressShardAndSmokeTest(t *testing.T) {
 		snap.Models[0].Download.ShardCount == nil || *snap.Models[0].Download.ShardCount != 3 {
 		t.Fatalf("unexpected shard download progress: %+v", snap.Models[0].Download)
 	}
+	// Engine bytes ride inside total and are capped to it.
+	engine := 1500.0
+	if !applyProgress(&snap, libraryEvent{
+		Event: "progress", Model: json.RawMessage(`"` + id + `"`),
+		Phase: "download", Done: 600, Total: 1000, EngineTotal: &engine,
+	}) {
+		t.Fatal("expected engine download progress to apply")
+	}
+	if got := snap.Models[0].Download.EngineTotalBytes; got == nil || *got != 1000 {
+		t.Fatalf("engine_total_bytes = %v, want 1000 (capped to total)", got)
+	}
+	zero := 0.0
+	applyProgress(&snap, libraryEvent{
+		Event: "progress", Model: json.RawMessage(`"` + id + `"`),
+		Phase: "download", Done: 700, Total: 1000, EngineTotal: &zero,
+	})
+	if got := snap.Models[0].Download.EngineTotalBytes; got != nil {
+		t.Fatalf("engine_total_bytes = %v, want absent once the engine is not part of the download", *got)
+	}
 	snap.Models[0].State = "idle"
 	ctxTokens := 4096.0
 	if !applyProgress(&snap, libraryEvent{
@@ -251,6 +270,9 @@ func TestRunCustomSearchProbeAndCustomDownloadStdinTokenSafety(t *testing.T) {
 	if probeRes.Outcome != "gated" || probeRes.HubHTTPStatus == nil || *probeRes.HubHTTPStatus != 401 {
 		t.Fatalf("unexpected probe result: %+v", probeRes)
 	}
+	if probeRes.AccessReason != "not_found_or_private" {
+		t.Fatalf("access_reason = %q, want not_found_or_private", probeRes.AccessReason)
+	}
 
 	lib := New(Options{
 		Tool:             &tool,
@@ -279,5 +301,26 @@ func TestRunCustomSearchProbeAndCustomDownloadStdinTokenSafety(t *testing.T) {
 	stdinBytes, _ = os.ReadFile(stdinCapture)
 	if !strings.Contains(string(stdinBytes), `"repo_id":"bartowski/Qwen"`) || !strings.Contains(string(stdinBytes), secret) {
 		t.Fatalf("custom download stdin = %q", stdinBytes)
+	}
+}
+
+func TestSanitizeCustomProbeAccessReason(t *testing.T) {
+	for _, tc := range []struct {
+		outcome, reason, want string
+	}{
+		{"gated", "gated", "gated"},
+		{"gated", "not_found_or_private", "not_found_or_private"},
+		// A value from a newer tool reads as absent.
+		{"gated", "license_required", ""},
+		// The field only qualifies a gated outcome.
+		{"not_found", "not_found_or_private", ""},
+	} {
+		got, err := sanitizeCustomProbeResult(wire.LocalModelCustomProbeResult{Outcome: tc.outcome, AccessReason: tc.reason}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.AccessReason != tc.want {
+			t.Fatalf("%s/%s: access_reason = %q, want %q", tc.outcome, tc.reason, got.AccessReason, tc.want)
+		}
 	}
 }

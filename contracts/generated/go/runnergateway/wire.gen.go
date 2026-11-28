@@ -1399,12 +1399,13 @@ func (LocalModelAvailability) RequiredFields() []string { return []string{"downl
 
 // LocalModelDownloadProgress mirrors the LocalModelDownloadProgress schema shape.
 type LocalModelDownloadProgress struct {
-	Step           string  `json:"step"`
-	DoneBytes      uint64  `json:"done_bytes"`
-	TotalBytes     uint64  `json:"total_bytes"`
-	BytesPerSecond *uint64 `json:"bytes_per_second,omitempty"`
-	ShardIndex     *uint64 `json:"shard_index,omitempty"`
-	ShardCount     *uint64 `json:"shard_count,omitempty"`
+	Step             string  `json:"step"`
+	DoneBytes        uint64  `json:"done_bytes"`
+	TotalBytes       uint64  `json:"total_bytes"`
+	BytesPerSecond   *uint64 `json:"bytes_per_second,omitempty"`
+	ShardIndex       *uint64 `json:"shard_index,omitempty"`
+	ShardCount       *uint64 `json:"shard_count,omitempty"`
+	EngineTotalBytes *uint64 `json:"engine_total_bytes,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a LocalModelDownloadProgress.
@@ -1783,6 +1784,7 @@ type LocalModelCustomProbeHost struct {
 	PoolTotalBytes       *uint64  `json:"pool_total_bytes,omitempty"`
 	PoolSoftBudgetBytes  *uint64  `json:"pool_soft_budget_bytes,omitempty"`
 	PoolHardCeilingBytes *uint64  `json:"pool_hard_ceiling_bytes,omitempty"`
+	EngineDownloadBytes  *uint64  `json:"engine_download_bytes,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a LocalModelCustomProbeHost.
@@ -1867,6 +1869,7 @@ type LocalModelCustomProbeResult struct {
 	QuantVariants        []LocalModelCustomQuantVariant    `json:"quant_variants,omitempty"`
 	HubHTTPStatus        *uint64                           `json:"hub_http_status,omitempty"`
 	TokenProvided        *bool                             `json:"token_provided,omitempty"`
+	AccessReason         string                            `json:"access_reason,omitempty"`
 	Reason               string                            `json:"reason,omitempty"`
 	SuggestedSearchQuery string                            `json:"suggested_search_query,omitempty"`
 	Hub                  string                            `json:"hub,omitempty"`

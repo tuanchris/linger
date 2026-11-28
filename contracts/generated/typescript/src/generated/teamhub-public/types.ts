@@ -4913,6 +4913,11 @@ export interface components {
       shard_index?: number;
       /** @description Total number of shards in this download. */
       shard_count?: number;
+      /**
+       * Format: int64
+       * @description Bytes of the local engine counted inside total_bytes, present while a first custom download also fetches the engine.
+       */
+      engine_total_bytes?: number;
     };
     LocalModelEndpoint: {
       base_url: string;
@@ -5661,6 +5666,11 @@ export interface components {
       pool_soft_budget_bytes?: number;
       /** Format: int64 */
       pool_hard_ceiling_bytes?: number;
+      /**
+       * Format: int64
+       * @description Bytes of the local engine the first custom download also fetches, on top of any quant's size and disk check. 0 once the engine is installed; absent when unknown or no engine build fits this host.
+       */
+      engine_download_bytes?: number;
     };
     LocalModelCustomMmprojCandidate: {
       path: string;
@@ -5726,6 +5736,11 @@ export interface components {
       quant_variants?: components["schemas"]["LocalModelCustomQuantVariant"][];
       hub_http_status?: number;
       token_provided?: boolean;
+      /**
+       * @description Only with outcome gated. gated: access really is gated. not_found_or_private: the hub answered 401 for the repository's metadata, which it does alike for a private repository and a name that does not exist. Absent from older tools.
+       * @enum {string}
+       */
+      access_reason?: "gated" | "not_found_or_private";
       reason?: components["schemas"]["LocalModelCustomIncompatibleReason"];
       suggested_search_query?: string;
       hub?: components["schemas"]["LocalModelCustomHub"];

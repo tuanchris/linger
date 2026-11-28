@@ -19,7 +19,10 @@ export const customModelsMessages = defineMessages("customModels", {
 
   // Omnibox & filters.
   hubSourceGroup: "Model hub source",
-  hubAll: "All Hubs",
+  hubAll: "All hubs",
+  probeTargetHint: "Probes {repo} on {hub}.",
+  probeTargetAllHubsHint:
+    "Probes {repo} on {hub}. Choose ModelScope above to look there instead.",
   hubHuggingFace: "Hugging Face",
   hubHuggingFaceShort: "HF",
   hubModelScope: "ModelScope",
@@ -74,10 +77,21 @@ export const customModelsMessages = defineMessages("customModels", {
   contextKilo: "{value}K ctx",
 
   // Gated repository token unlock card.
-  gatedTitle: "Gated or Private Repository",
+  // A hub answers 401 alike for a private repository, a gated one, and a
+  // name that does not exist, so the 401 copy names all three.
+  gatedTitle: "Private, gated, or not found",
   gatedHttpBadge: "HTTP {status}",
   gatedDescription:
-    "<repo>{repoId}</repo> requires a read-only {hub} access token before metadata and file sizes can be inspected.",
+    "<repo>{repoId}</repo> can't be read on {hub} without a token. It may be private or gated, or the name may be misspelled. Check the spelling, or paste a read-only token that can access it.",
+  gatedNotFoundOrPrivateTitle: "Private or not found",
+  gatedNotFoundOrPrivateDescription:
+    "<repo>{repoId}</repo> is private on {hub} or doesn't exist; the hub answers both the same way. Check the spelling, or paste a read-only token that can access it.",
+  gatedOnlyTitle: "Gated repository",
+  gatedOnlyDescription:
+    "<repo>{repoId}</repo> is gated on {hub}. Paste a read-only token that has access to inspect it.",
+  gatedForbiddenTitle: "Access restricted",
+  gatedForbiddenDescription:
+    "<repo>{repoId}</repo> exists on {hub}, but it can't be read with this access. Accept the repository's terms on {hub}, or paste a read-only token that has access.",
   tokenLabel: "Read-only access token",
   tokenPlaceholder: "Paste read-only token ({prefix}…)",
   unlockRepo: "Unlock Repo",
@@ -116,17 +130,20 @@ export const customModelsMessages = defineMessages("customModels", {
   alreadyInstalledBadge: "Installed",
   shardsMerged: "{count} shards merged",
   downloadSizeLabel: "{size} download",
+  engineIncludedNote:
+    "Includes the local engine (first install only): <size>{size}</size>",
   bitsPerWeight: "{bits} bits/weight",
   mmprojCompanionNote: "Includes multimodal projector {file} (+{size})",
   selectQuantHeading: "Select quantization ({count})",
-  quantOptionMeta: "{size} · ~{memory} RAM",
+  quantOptionMemory: "~{memory} RAM",
   preflightHeading: "Preflight Check · {host}",
   standbyIsolatedBadge: "Standby-First isolated",
   diskHeadroomLabel: "Disk space (1.1x headroom)",
   diskFreeRatio: "{required} / {free} free",
   diskHardStop:
     "Hard stop: not enough free disk space for download + <code>.part</code> temp files.",
-  switchSmallerQuant: "Switch to {label} ({size} · needs {required})",
+  switchSmallerQuant: "Switch to {label}",
+  switchSmallerQuantDetail: "{size} download · needs {required} free",
   freeDiskNeeded: "Free at least {shortfall} on disk before downloading.",
   memoryEstimateLabel: "Memory / VRAM estimate",
   memoryBasisGguf: "Estimated from GGUF header metadata",

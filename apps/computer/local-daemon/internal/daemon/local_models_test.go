@@ -713,7 +713,7 @@ func TestLocalModelsForceLoadAndAdmissionV2Gating(t *testing.T) {
 	}
 }
 func TestPublishLocalModelsGatesCustomFeature(t *testing.T) {
-	shardIdx, shardCnt, ctxTokens := uint64(1), uint64(3), uint64(4096)
+	shardIdx, shardCnt, ctxTokens, engineTotal := uint64(1), uint64(3), uint64(4096), uint64(60)
 	snapshot := wire.LocalModelsSnapshot{
 		Available:  true,
 		ObservedAt: "2026-11-26T00:00:00Z",
@@ -729,7 +729,7 @@ func TestPublishLocalModelsGatesCustomFeature(t *testing.T) {
 				Engine:   "mlx",
 				Origin:   "custom",
 				Custom:   &wire.LocalModelCustomInfo{Hub: "huggingface", RepoID: "bartowski/Qwen", Format: "gguf", VariantID: "Q4_K_M", ShardCount: 3, StandbyOnRestart: true},
-				Download: &wire.LocalModelDownloadProgress{Step: "download", DoneBytes: 10, TotalBytes: 100, ShardIndex: &shardIdx, ShardCount: &shardCnt},
+				Download: &wire.LocalModelDownloadProgress{Step: "download", DoneBytes: 10, TotalBytes: 100, ShardIndex: &shardIdx, ShardCount: &shardCnt, EngineTotalBytes: &engineTotal},
 				Verification: &wire.LocalModelVerification{
 					Status: "verified", ContextTokens: &ctxTokens,
 				},
@@ -752,7 +752,7 @@ func TestPublishLocalModelsGatesCustomFeature(t *testing.T) {
 	}
 	oldModel := oldFrame.LocalModels.Models[0]
 	if oldModel.Origin != "" || oldModel.Custom != nil || oldModel.Verification != nil || oldModel.Engine != "" ||
-		oldModel.Download.ShardIndex != nil || oldModel.Download.ShardCount != nil ||
+		oldModel.Download.ShardIndex != nil || oldModel.Download.ShardCount != nil || oldModel.Download.EngineTotalBytes != nil ||
 		oldModel.Error.Code != "UNKNOWN_ERROR" {
 		t.Fatalf("legacy service received custom fields: %+v", oldModel)
 	}
@@ -772,7 +772,8 @@ func TestPublishLocalModelsGatesCustomFeature(t *testing.T) {
 	}
 	newModel := newFrame.LocalModels.Models[0]
 	if newModel.Origin != "custom" || newModel.Custom == nil || newModel.Verification == nil || newModel.Engine != "mlx" ||
-		newModel.Download.ShardIndex == nil || *newModel.Download.ShardIndex != 1 || newModel.Error.Code != "HUB_AUTH_REQUIRED" {
+		newModel.Download.ShardIndex == nil || *newModel.Download.ShardIndex != 1 || newModel.Error.Code != "HUB_AUTH_REQUIRED" ||
+		newModel.Download.EngineTotalBytes == nil || *newModel.Download.EngineTotalBytes != 60 {
 		t.Fatalf("new service lost custom fields: %+v", newModel)
 	}
 }

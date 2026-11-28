@@ -2762,6 +2762,11 @@ export const runnerGatewayEnvelopeSchema = {
             "Total shard count for sharded custom downloads. Sent only when runner.welcome service_features names local_models_custom.",
           $ref: "#/$defs/PositiveInteger",
         },
+        engine_total_bytes: {
+          description:
+            "Engine bytes counted inside total_bytes while a first custom download also fetches the local engine. Sent only when runner.welcome service_features names local_models_custom.",
+          $ref: "#/$defs/NonNegativeInteger",
+        },
       },
     },
     LocalModelEndpoint: {
@@ -3710,6 +3715,9 @@ export const runnerGatewayEnvelopeSchema = {
         pool_hard_ceiling_bytes: {
           $ref: "#/$defs/NonNegativeInteger",
         },
+        engine_download_bytes: {
+          $ref: "#/$defs/NonNegativeInteger",
+        },
       },
     },
     LocalModelCustomMmprojCandidate: {
@@ -3900,6 +3908,9 @@ export const runnerGatewayEnvelopeSchema = {
         },
         token_provided: {
           type: "boolean",
+        },
+        access_reason: {
+          enum: ["gated", "not_found_or_private"],
         },
         reason: {
           enum: ["raw_safetensors", "mlx_unsupported", "no_runnable_files"],

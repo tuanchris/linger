@@ -565,6 +565,13 @@ components:
           description: Total number of shards in this download.
           type: integer
           minimum: 1
+        engine_total_bytes:
+          description: >-
+            Bytes of the local engine counted inside total_bytes, present
+            while a first custom download also fetches the engine.
+          type: integer
+          format: int64
+          minimum: 0
     LocalModelEndpoint:
       type: object
       additionalProperties: false
@@ -1611,6 +1618,14 @@ components:
           type: integer
           format: int64
           minimum: 0
+        engine_download_bytes:
+          description: >-
+            Bytes of the local engine the first custom download also fetches,
+            on top of any quant's size and disk check. 0 once the engine is
+            installed; absent when unknown or no engine build fits this host.
+          type: integer
+          format: int64
+          minimum: 0
     LocalModelCustomMmprojCandidate:
       type: object
       additionalProperties: false
@@ -1809,6 +1824,19 @@ components:
           maximum: 499
         token_provided:
           type: boolean
+        access_reason:
+          description: >-
+            Only with outcome gated. gated: access really is gated.
+            not_found_or_private: the hub answered 401 for the repository's
+            metadata, which it does alike for a private repository and a name
+            that does not exist. Absent from older tools.
+          type: string
+          enum: [gated, not_found_or_private]
+          x-enum-varnames:
+            [
+              LocalModelCustomProbeAccessReasonGated,
+              LocalModelCustomProbeAccessReasonNotFoundOrPrivate,
+            ]
         reason:
           $ref: "#/components/schemas/LocalModelCustomIncompatibleReason"
         suggested_search_query:
