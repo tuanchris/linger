@@ -18,9 +18,10 @@ base_ref = args.get("base_ref", "origin/main")
 win_host = args.get("win_host", "ASUS@192.168.20.234")
 linux_host = args.get("linux_host", "junwen@192.168.10.117")
 tier_scope = args.get("tier_scope", "quick")
+win_browser = args.get("win_browser", "auto")
 auto_fix = bool(args.get("auto_fix", False))
 suite20_dir = args.get("suite20_dir", "")
-repo_root = WORKSPACES[0] if WORKSPACES else os.getcwd()
+repo_root = args.get("repo_root") or os.getcwd() or (WORKSPACES[0] if WORKSPACES else "")
 
 STAGE_SCHEMA = {
     "type": "object",
@@ -106,10 +107,10 @@ stages = [
         "Win11 Remote Regression",
         make_os_prompt(
             "Win11",
-            f"Cross-compile `GOOS=windows GOARCH=amd64 go test -c ./internal/linger/localtools` to /tmp, "
+            f"Cross-compile `GOOS=windows GOARCH=amd64 go test -c ./internal/linger/localtools` to a private mktemp directory, "
             f"upload to `{win_host}` under `%LOCALAPPDATA%\\Temp\\linger-gate-run`, and execute in Interactive Session 1 "
             "via a one-shot Scheduled Task (`/IT`) with Linger's bundled cua-driver.exe, node.exe, Playwright MCP, "
-            "and Microsoft Edge (`LINGER_UI_BROWSER_CHROME`). Compare Linger vs Stock Codex (Codex Desktop pipes). "
+            f"and `--win-browser {win_browser}` (auto-selecting Chrome when installed, otherwise Edge). Compare Linger vs Stock Codex. "
             "Remove the Scheduled Task, close any stray test windows, and delete the remote temp directory.",
         ),
         STAGE_SCHEMA,

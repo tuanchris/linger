@@ -26,6 +26,17 @@
         "enum": ["quick", "full"],
         "description": "'quick' runs Tier 0 + targeted Tier 1/2/3 regression; 'full' runs all 4 tiers across all 3 OSes."
       },
+      "win_browser": {
+        "type": "string",
+        "default": "auto",
+        "enum": ["auto", "edge", "chrome"],
+        "description": "Windows browser backend for Linger and Stock Codex ('auto' prefers Chrome when installed, else Edge)."
+      },
+      "repo_root": {
+        "type": "string",
+        "default": "",
+        "description": "Optional repository or worktree root path; defaults to workflow Cwd."
+      },
       "auto_fix": {
         "type": "boolean",
         "default": false,
