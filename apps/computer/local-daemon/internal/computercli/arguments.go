@@ -29,8 +29,11 @@ type command struct {
 	// daemon logs
 	follow bool
 	lines  int
-	// daemon runners inspect|stop
+	// daemon runners inspect|stop, mcp show|allow|revoke
 	agentID string
+	// mcp allow|revoke
+	mcpServers []string
+	mcpURLs    []string
 
 	// login
 	webURL                    string
@@ -58,7 +61,7 @@ type parseOptions struct {
 	commandName      string
 }
 
-var groups = map[string]bool{"auth": true, "daemon": true, "runtime": true}
+var groups = map[string]bool{"auth": true, "daemon": true, "mcp": true, "runtime": true}
 
 func isHelpFlag(value string) bool { return value == "help" || value == "--help" || value == "-h" }
 
@@ -236,6 +239,46 @@ func parseArguments(rawArgs []string, options parseOptions) (command, error) {
 			parsed.name, parsed.agentID = "runner-"+args[0], args[1]
 			return parsed, nil
 		}
+	case "mcp list":
+		if parsed.json, err = removeFlag(&args, "--json"); err != nil {
+			return command{}, err
+		}
+		parsed.name = "mcp-list"
+		return parsed, requireEmpty()
+	case "mcp show":
+		if parsed.json, err = removeFlag(&args, "--json"); err != nil {
+			return command{}, err
+		}
+		if len(args) > 1 {
+			return command{}, unknown()
+		}
+		if len(args) == 1 {
+			parsed.agentID = args[0]
+		}
+		parsed.name = "mcp-show"
+		return parsed, nil
+	case "mcp allow", "mcp revoke":
+		for index := slices.Index(args, "--url"); index != -1; index = slices.Index(args, "--url") {
+			if index+1 >= len(args) || args[index+1] == "" {
+				return command{}, newError(categoryUsage, "--url requires a URL pattern")
+			}
+			parsed.mcpURLs = append(parsed.mcpURLs, args[index+1])
+			args = slices.Delete(args, index, index+2)
+		}
+		if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+			return command{}, newError(categoryUsage, name+" requires an Agent id")
+		}
+		parsed.agentID, parsed.mcpServers = args[0], args[1:]
+		for _, server := range parsed.mcpServers {
+			if strings.HasPrefix(server, "-") {
+				return command{}, unknown()
+			}
+		}
+		if name == "mcp allow" && len(parsed.mcpServers) == 0 && len(parsed.mcpURLs) == 0 {
+			return command{}, newError(categoryUsage, "mcp allow requires a server name or --url")
+		}
+		parsed.name = strings.ReplaceAll(name, " ", "-")
+		return parsed, nil
 	case "daemon service":
 		action := ""
 		if len(args) > 0 {

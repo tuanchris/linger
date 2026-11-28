@@ -9,6 +9,11 @@ const runtimePathOptions = `  --codex-path <path>          Use this Codex execut
 
 const configOption = `  --config <path>              Use another Computer config file`
 
+const mcpTrustNote = `Agents read what other people write in their Rooms, so a Room message can
+steer an Agent toward your accounts through these servers. Allow only the
+servers an Agent needs. Only someone at this computer can change this.
+`
+
 var commandHelp = map[string]string{
 	"login": `Usage:
   linger-computer login [options]
@@ -146,6 +151,53 @@ Options:
 	"version": `Usage:
   linger-computer version
 `,
+	"mcp": `Usage:
+  linger-computer mcp <command>
+
+Let an Agent use your own MCP servers in its Claude and Codex Runs. Off by
+default: an Agent uses only the Computer's own servers until you allow some.
+
+Commands:
+  list [--json]                List the MCP servers in your Claude and Codex configuration
+  show [<agent-id>] [--json]   Show which of your servers each Agent may use
+  allow <agent-id> [<server>...] [--url <pattern>]...
+                               Let an Agent use these servers
+  revoke <agent-id> [<server>...] [--url <pattern>]...
+                               Stop an Agent using these servers, or all of them
+
+` + mcpTrustNote,
+	"mcp list": `Usage:
+  linger-computer mcp list [--json]
+
+List the server names in your Claude config (~/.claude.json, or .claude.json in
+CLAUDE_CONFIG_DIR), the claude.ai connectors you have connected, and the
+mcp_servers of your Codex config.toml. Commands, arguments, environment,
+headers and URL paths are not shown.
+`,
+	"mcp show": `Usage:
+  linger-computer mcp show [<agent-id>] [--json] [--config <path>]
+`,
+	"mcp allow": `Usage:
+  linger-computer mcp allow <agent-id> [<server>...] [--url <pattern>]... [--config <path>]
+
+Let an Agent use some of your own MCP servers.
+
+  <server>                     A server name from mcp list: a Claude user-scope
+                               server, a claude.ai connector such as
+                               "claude.ai Gmail", or a Codex mcp_servers key.
+                               Only named servers' tools can run.
+  --url <pattern>              Claude only: also let servers whose URL matches
+                               connect, such as https://*.example.com/*. A
+                               claude.ai connector connects only by URL, so give
+                               both its URL pattern and its name.
+
+` + mcpTrustNote,
+	"mcp revoke": `Usage:
+  linger-computer mcp revoke <agent-id> [<server>...] [--url <pattern>]... [--config <path>]
+
+Stop an Agent using the named servers and URL patterns. With neither, the
+Agent stops using all of your servers.
+`,
 }
 
 const generalHelp = `Linger Computer connects this computer to Linger so agents can run here.
@@ -159,6 +211,7 @@ Commands:
   daemon start|stop|restart    Manage the background daemon
   daemon status                Show the connection and runtime summary
   daemon logs [-f]             Show daemon logs
+  mcp list|show|allow|revoke   Let an Agent use your own MCP servers
   runtime check [name]         Check Codex, Claude Code, Pi, and Antigravity
   runtime login <name>         Open a runtime here to sign in to it
   doctor                       Check installation, connection, and runtimes

@@ -524,6 +524,14 @@ func run(args []string) (resultErr error) {
 			CodexModelSessionHome: codexModelSessions.Home(),
 			PiMCPExtension:        piExtension,
 			ShellTextHook:         executable,
+			MCPPassThrough: func(agentID string) native.MCPPassThrough {
+				file, err := computerconfig.LoadMCPPassThrough(computer.StateDirectory)
+				if err != nil {
+					// Unreadable allows nothing: the Run keeps only the daemon's servers.
+					slog.Warn("runner.mcp_pass_through.unreadable", "error", err)
+				}
+				return file.Agents[agentID]
+			},
 		}, OperationResolver: resolver,
 		Ledger: daemon.NewMemoryLedger(), Registrations: registrationStore, Assignments: assignmentStore, ContextViews: views,
 		LocalSkills: localSkills, LocalTools: toolBinder,

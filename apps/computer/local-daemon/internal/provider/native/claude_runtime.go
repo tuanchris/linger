@@ -62,6 +62,7 @@ func (r *claudeRuntime) Start(ctx context.Context, prompt string, spec RunSpec) 
 	if spec.ClaudePolicy == nil {
 		return nil, errors.New("Claude tool policy is required")
 	}
+	spec.ClaudePolicy = claudeRunPolicy(spec)
 	if err := claudeCheckEffort(spec.Effort); err != nil {
 		return nil, err
 	}
@@ -181,7 +182,7 @@ func (r *claudeRuntime) launchProcess(spec RunSpec, launch claudeLaunch, front *
 		front.Close()
 		return nil, fmt.Errorf("write Claude MCP configuration: %w", err)
 	}
-	argv := append(append([]string(nil), launch.launchArgs...), "--mcp-config", mcpPath)
+	argv := append(append([]string(nil), launch.launchArgs...), claudeMCPConfigArgs(spec.ClaudePolicy, mcpPath)...)
 	abandon := func(release func() error) {
 		front.Close()
 		mcpCleanup()

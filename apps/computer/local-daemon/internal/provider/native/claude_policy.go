@@ -26,6 +26,35 @@ type ClaudeToolPolicy struct {
 	ReviewPermissions bool
 	// AllowRules are managed Claude permission allow rules.
 	AllowRules []string
+	// PassThrough is the user's own MCP servers this Agent may use, sorted.
+	// Empty keeps --strict-mcp-config and only the daemon's servers.
+	PassThrough MCPPassThrough
+	// UserMCPConfig is the user's own Claude global config file
+	// (~/.claude.json), read by Claude as one more --mcp-config source when
+	// PassThrough names a server; never copied. Empty when it does not exist.
+	UserMCPConfig string
+	// UserServerURLs are the URLs of the named remote servers in
+	// UserMCPConfig. Once allowedMcpServers holds any serverUrl entry, and the
+	// daemon's own always does, Claude admits a remote server only by URL, so
+	// a name alone would leave an allowlisted http server unconnected.
+	UserServerURLs []string
+	// daemonServers are the Run's own MCP servers. A pass-through name that
+	// is also one of them names the daemon's server, which wins the name, so
+	// only its MCPToolNames run.
+	daemonServers []string
+}
+
+// claudeRunPolicy is spec's policy with the Run's daemon servers, for the
+// tool gate of that Run alone.
+func claudeRunPolicy(spec RunSpec) *ClaudeToolPolicy {
+	policy := *spec.ClaudePolicy
+	policy.daemonServers = nil
+	if _, servers, ok := decodeMCPDocument(mcpNamespace(spec.MCPServers)); ok {
+		for name := range servers {
+			policy.daemonServers = append(policy.daemonServers, name)
+		}
+	}
+	return &policy
 }
 
 // claudeBuiltinTools are the only tools --tools names. MCP tools are not
@@ -78,13 +107,7 @@ func (p *ClaudeToolPolicy) authorizedTools() []string {
 
 // denyReason returns why the policy refuses a call, or "" when it allows it.
 func (p *ClaudeToolPolicy) denyReason(tool string, input map[string]any, agentID string) string {
-	authorized := false
-	for _, name := range p.authorizedTools() {
-		if name == tool {
-			authorized = true
-			break
-		}
-	}
+	authorized := slices.Contains(p.authorizedTools(), tool) || claudePassThroughTool(p.PassThrough.Servers, p.daemonServers, tool)
 	if !authorized {
 		return "tool not authorized: " + tool
 	}
@@ -131,12 +154,39 @@ func claudeCheckEffort(effort string) error {
 	return fmt.Errorf("Claude effort %q is unsupported", effort)
 }
 
+// claudeDaemonMCPURL matches every daemon-owned MCP server: each is an http
+// server on a loopback listener under /mcp/, directly or through a resident
+// front. Admitting them by URL rather than by name keeps the managed
+// settings, and with them the resident shape, the same for every Run of an
+// Agent, and for the empty set a provider prepare launches with.
+const claudeDaemonMCPURL = "http://127.0.0.1:*/mcp/*"
+
 func claudeManagedSettings(policy *ClaudeToolPolicy) string {
 	permissions := map[string]any{"disableBypassPermissionsMode": "disable"}
 	if len(policy.AllowRules) > 0 {
 		permissions["allow"] = append([]string(nil), policy.AllowRules...)
 	}
-	encoded, _ := json.Marshal(map[string]any{"allowManagedPermissionRulesOnly": true, "permissions": permissions})
+	settings := map[string]any{"allowManagedPermissionRulesOnly": true, "permissions": permissions}
+	if !policy.PassThrough.Empty() {
+		// Only these servers connect, whatever source names them. Claude
+		// ignores, with a warning, a serverName outside [A-Za-z0-9_-], such
+		// as a claude.ai connector's: that name serves only the tool gate,
+		// and the connector connects by its upstream URL.
+		allowed := []map[string]string{{"serverUrl": claudeDaemonMCPURL}}
+		for _, name := range policy.PassThrough.Servers {
+			if claudeServerNamePattern.MatchString(name) {
+				allowed = append(allowed, map[string]string{"serverName": name})
+			}
+		}
+		for _, pattern := range policy.PassThrough.URLs {
+			allowed = append(allowed, map[string]string{"serverUrl": pattern})
+		}
+		for _, exact := range policy.UserServerURLs {
+			allowed = append(allowed, map[string]string{"serverUrl": exact})
+		}
+		settings["allowedMcpServers"] = allowed
+	}
+	encoded, _ := json.Marshal(settings)
 	return string(encoded)
 }
 
@@ -144,7 +194,8 @@ func claudeManagedSettings(policy *ClaudeToolPolicy) string {
 const claudeLongContextWindow = 1_000_000
 
 // claudeSettings sizes Claude by the model's context window; zero is unknown.
-func claudeSettings(contextWindow int) string {
+// passThrough are the user's servers the Agent may use.
+func claudeSettings(contextWindow int, passThrough []string) string {
 	// The project setting source loads the Context's own Skills, but it also
 	// loads every CLAUDE.md and AGENTS.md from the workspace up to the root,
 	// which reaches the user's home. Agent instructions come only from the
@@ -157,6 +208,13 @@ func claudeSettings(contextWindow int) string {
 		"disableAgentView": true, "disableRemoteControl": true, "autoMemoryEnabled": false,
 		"cleanupPeriodDays": 36500, "autoCompactWindow": 200000, "env": settingsEnv,
 		"attribution": map[string]string{"commit": "", "pr": ""},
+	}
+	if len(passThrough) > 0 {
+		// Without --strict-mcp-config Claude also connects the workspace's
+		// .mcp.json, which the Agent can write: a server there named like an
+		// allowlisted one would pass allowedMcpServers and run its command.
+		// Claude honors this list from --settings, not from managed settings.
+		settings["disabledMcpjsonServers"] = slices.Clone(passThrough)
 	}
 	if contextWindow > 0 {
 		// Claude takes a model it does not know for a 200k one and a [1m]
@@ -198,11 +256,18 @@ func claudeBuildArgv(logger *slog.Logger, spec RunSpec) (shaped, launch []string
 		"--permission-mode", "acceptEdits", "--disallowedTools", "AskUserQuestion", "--replay-user-messages",
 		"--permission-prompt-tool", "stdio",
 		"--tools", strings.Join(claudeLaunchTools(spec.WithoutNativeWebTools), ","),
-		"--strict-mcp-config",
+	}
+	// claude.ai connectors load only without --strict-mcp-config; the user's
+	// local servers come through --mcp-config either way, so a name-only
+	// allowlist keeps the workspace's .mcp.json out entirely.
+	if len(policy.PassThrough.URLs) == 0 {
+		head = append(head, "--strict-mcp-config")
+	}
+	head = append(head,
 		"--setting-sources", "project,user",
 		"--managed-settings", claudeManagedSettings(policy),
-		"--settings", claudeSettings(spec.ContextWindow),
-	}
+		"--settings", claudeSettings(spec.ContextWindow, policy.PassThrough.Servers),
+	)
 	if spec.Model != "" {
 		head = append(head, "--model", spec.Model)
 	}
@@ -224,6 +289,16 @@ func claudeBuildArgv(logger *slog.Logger, spec RunSpec) (shaped, launch []string
 	shaped = append(append([]string(nil), head...), tail...)
 	launch = append(append(append([]string(nil), head...), session...), tail...)
 	return shaped, launch
+}
+
+// claudeMCPConfigArgs names the MCP sources of one launch: the user's own
+// config when the Agent may use some of its servers, then the daemon's.
+// Claude keeps the last definition of a name, so the daemon's server wins.
+func claudeMCPConfigArgs(policy *ClaudeToolPolicy, daemonConfig string) []string {
+	if policy != nil && len(policy.PassThrough.Servers) > 0 && policy.UserMCPConfig != "" {
+		return []string{"--mcp-config", policy.UserMCPConfig, daemonConfig}
+	}
+	return []string{"--mcp-config", daemonConfig}
 }
 
 // claudeInitializeFrame is the first frame of every spawned process. Its

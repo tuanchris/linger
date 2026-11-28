@@ -106,7 +106,7 @@ func TestCodexManagedProjection(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw := json.RawMessage(`{"mcpServers":{"remote":{"type":"HTTP","url":"http://127.0.0.1:1/mcp","headers":{"Authorization":"Bearer t"},"tools":["a"]},"local":{"command":"bin","args":["-v"],"env":{"N":1.5}}}}`)
-	if err := codexProjectMCP(home, raw); err != nil {
+	if _, err := codexProjectMCP(home, raw, nil, false); err != nil {
 		t.Fatal(err)
 	}
 	first, _ := os.ReadFile(config)
@@ -126,24 +126,24 @@ func TestCodexManagedProjection(t *testing.T) {
 	if info, _ := os.Stat(config); !privateModeMatches(info, 0o600) {
 		t.Fatalf("mode = %v", info.Mode())
 	}
-	if err := codexProjectMCP(home, raw); err != nil {
+	if _, err := codexProjectMCP(home, raw, nil, false); err != nil {
 		t.Fatal(err)
 	}
 	if again, _ := os.ReadFile(config); string(again) != string(first) {
 		t.Fatal("projection is not byte-stable")
 	}
-	if err := codexProjectMCP(home, json.RawMessage(`{}`)); err != nil {
+	if _, err := codexProjectMCP(home, json.RawMessage(`{}`), nil, false); err != nil {
 		t.Fatal(err)
 	}
 	if cleared, _ := os.ReadFile(config); strings.Contains(string(cleared), "Bearer") || strings.Contains(string(cleared), "remote") {
 		t.Fatalf("{} kept servers: %s", cleared)
 	}
 	before, _ := os.ReadFile(config)
-	if err := codexProjectMCP(home, nil); err != nil {
+	if _, err := codexProjectMCP(home, nil, nil, false); err != nil {
 		t.Fatal(err)
 	}
 	for _, bad := range []string{`[]`, `{"mcpServers":null}`, `{"mcpServers":{"a.b":{}}}`, `{"mcpServers":{"a":null}}`} {
-		if err := codexProjectMCP(home, json.RawMessage(bad)); err == nil {
+		if _, err := codexProjectMCP(home, json.RawMessage(bad), nil, false); err == nil {
 			t.Fatalf("%s accepted", bad)
 		}
 	}
@@ -153,7 +153,7 @@ func TestCodexManagedProjection(t *testing.T) {
 	if err := os.WriteFile(config, []byte("not = = toml"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := codexProjectMCP(home, raw); err == nil || !strings.HasPrefix(err.Error(), "decode Codex configuration: ") {
+	if _, err := codexProjectMCP(home, raw, nil, false); err == nil || !strings.HasPrefix(err.Error(), "decode Codex configuration: ") {
 		t.Fatalf("malformed TOML = %v", err)
 	}
 	if data, _ := os.ReadFile(config); string(data) != "not = = toml" {
@@ -163,14 +163,14 @@ func TestCodexManagedProjection(t *testing.T) {
 	_ = os.WriteFile(target, []byte("x = 1\n"), 0o600)
 	_ = os.Remove(config)
 	if symlinkOrSkip(t, target, config) {
-		if err := codexProjectMCP(home, raw); err == nil {
+		if _, err := codexProjectMCP(home, raw, nil, false); err == nil {
 			t.Fatal("symlinked config accepted")
 		}
 		if data, _ := os.ReadFile(target); string(data) != "x = 1\n" {
 			t.Fatal("symlink target modified")
 		}
 	}
-	if err := codexProjectMCP("", raw); !errors.Is(err, errCodexMissingHome) {
+	if _, err := codexProjectMCP("", raw, nil, false); !errors.Is(err, errCodexMissingHome) {
 		t.Fatalf("missing home = %v", err)
 	}
 }

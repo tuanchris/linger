@@ -553,3 +553,60 @@ func TestExecutorDebouncesReasoningFlushWhileStreaming(t *testing.T) {
 		t.Fatalf("unexpected trailing events: %d", len(published))
 	}
 }
+
+func TestExecutorResolvesMCPPassThroughPerAgent(t *testing.T) {
+	home := t.TempDir()
+	userConfig := filepath.Join(home, ".claude.json")
+	if err := os.WriteFile(userConfig, []byte(`{"mcpServers":{}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var asked []string
+	start := func(provider, kind string) native.RunSpec {
+		t.Helper()
+		results := make(chan native.Outcome, 1)
+		results <- native.Outcome{Status: "completed"}
+		close(results)
+		messages := make(chan native.Event)
+		close(messages)
+		var captured native.RunSpec
+		executor := Executor{
+			NewBackend: func(string, native.Profile) (native.Runtime, error) {
+				return fakeBackend{session: &native.Run{Events: messages, Outcome: results}, onExecute: func(spec native.RunSpec) { captured = spec }}, nil
+			},
+			MCPPassThrough: func(agentID string) native.MCPPassThrough {
+				asked = append(asked, agentID)
+				return native.MCPPassThrough{Servers: []string{"playwright", "linear", "playwright"}, URLs: []string{"https://*"}}
+			},
+		}
+		execution, err := executor.Start(t.Context(), OperationSpec{
+			OperationKind: kind, Provider: provider, ExecutablePath: "/bin/" + provider, AgentID: "agent-1",
+			WorkingDirectory: t.TempDir(), Environment: map[string]string{"HOME": home},
+		}, func(context.Context, protocol.Event) error { return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-execution.Result
+		return captured
+	}
+	for _, kind := range []string{"run.start", operationProviderPrepareKind} {
+		claude := start("claude", kind)
+		if got := claude.ClaudePolicy.PassThrough; strings.Join(got.Servers, ",") != "linear,playwright" || strings.Join(got.URLs, ",") != "https://*" ||
+			claude.ClaudePolicy.UserMCPConfig != userConfig || claude.CodexMCPServers != nil {
+			t.Fatalf("%s Claude spec = %+v", kind, claude.ClaudePolicy)
+		}
+		if codex := start("codex", kind); strings.Join(codex.CodexMCPServers, ",") != "linear,playwright" {
+			t.Fatalf("%s Codex servers = %v", kind, codex.CodexMCPServers)
+		}
+	}
+	asked = nil
+	// Pi needs a Runtime home this test does not give it; the allowlist is
+	// resolved, or not, before that.
+	_, _ = Executor{MCPPassThrough: func(agentID string) native.MCPPassThrough {
+		asked = append(asked, agentID)
+		return native.MCPPassThrough{}
+	}}.Start(t.Context(), OperationSpec{Provider: "pi", ExecutablePath: "/bin/pi", AgentID: "agent-1", WorkingDirectory: t.TempDir()},
+		func(context.Context, protocol.Event) error { return nil })
+	if len(asked) != 0 {
+		t.Fatalf("Pi resolved a pass-through for %v", asked)
+	}
+}

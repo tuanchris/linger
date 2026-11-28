@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -76,6 +77,8 @@ type codexProcess struct {
 	// app-server loaded at launch.
 	authPrint  string
 	skillPrint string
+	// passThrough is the user's own servers the app-server launched with.
+	passThrough []string
 
 	stdoutDone chan struct{}
 	waitDone   chan struct{}
@@ -180,7 +183,7 @@ func codexLaunch(profile Profile, spec RunSpec, executable, home, key string, at
 		configArgs:      append([]string(nil), profile.CodexConfigArgs...),
 		withoutWebTools: spec.WithoutNativeWebTools,
 		dir:             spec.Dir, model: spec.Model, effort: spec.Effort,
-		authPrint: authPrint, skillPrint: skillPrint,
+		authPrint: authPrint, skillPrint: skillPrint, passThrough: slices.Clone(spec.CodexMCPServers),
 		stdoutDone: make(chan struct{}), waitDone: make(chan struct{}),
 		front: front,
 	}

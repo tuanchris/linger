@@ -122,6 +122,9 @@ type RunSpec struct {
 	RuntimeHome           string
 	SharedTaskLink        permission.CodexTaskLink
 	ClaudePolicy          *ClaudeToolPolicy
+	// CodexMCPServers are the keys of the user's own top-level Codex
+	// mcp_servers this Agent may use, sorted; empty keeps only the daemon's.
+	CodexMCPServers []string
 	// ShellTextHook is the Daemon executable that Codex and the managed Pi
 	// extension run as shell-text-hook before a shell command, to refuse a
 	// TeamHub command whose text the shell would rewrite. Claude checks the

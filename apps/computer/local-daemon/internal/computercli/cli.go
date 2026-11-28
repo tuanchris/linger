@@ -169,6 +169,8 @@ func (c *cli) execute(ctx context.Context, parsed command) (int, error) {
 		return code, nil
 	case "service-list", "service-start", "service-stop":
 		return c.executeService(ctx, parsed)
+	case "mcp-list", "mcp-show", "mcp-allow", "mcp-revoke":
+		return c.executeMCP(parsed)
 	}
 	return c.executeRunner(ctx, parsed)
 }

@@ -129,6 +129,9 @@ type Executor struct {
 	// ShellTextHook is the Daemon's own executable, which Runs start as
 	// shell-text-hook before a shell command; empty runs no hook.
 	ShellTextHook string
+	// MCPPassThrough returns the user's own MCP servers an Agent's Claude and
+	// Codex Runs may use, read again for every Operation; nil allows none.
+	MCPPassThrough func(agentID string) native.MCPPassThrough
 }
 
 type Result struct {
@@ -321,9 +324,15 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 			logger.Warn("runner.teamhub_command_manifest.unavailable", "operation_kind", spec.OperationKind, "cli_directory", spec.TeamHubCLIBin, "error", err)
 		}
 	}
+	// A prepare resolves the same allowlist as the Run it precedes, so the
+	// process it parks has that Run's shape.
+	var passThrough native.MCPPassThrough
+	if e.MCPPassThrough != nil && spec.AgentID != "" && (spec.Provider == "claude" || spec.Provider == "codex") {
+		passThrough = e.MCPPassThrough(spec.AgentID).Sorted()
+	}
 	var claudePolicy *native.ClaudeToolPolicy
 	if spec.Provider == "claude" {
-		claudePolicy = &native.ClaudeToolPolicy{Workspace: spec.WorkingDirectory, SkillNames: append([]string{}, spec.ClaudeSkillNames...)}
+		claudePolicy = &native.ClaudeToolPolicy{Workspace: spec.WorkingDirectory, SkillNames: append([]string{}, spec.ClaudeSkillNames...), PassThrough: passThrough}
 		claudePolicy.MCPToolNames = append([]string(nil), spec.TrustedLocalMCPTools...)
 		if authorization.ReviewsPermissions() {
 			claudePolicy.ReviewPermissions = true
@@ -349,6 +358,15 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 		newBackend = native.Open
 	}
 	environment := cloneEnvironment(spec.Environment)
+	// Read before the Context home repoints CLAUDE_CONFIG_DIR at itself.
+	if claudePolicy != nil && len(passThrough.Servers) > 0 {
+		if path := localworkspace.ClaudeUserConfigFile(environment); path != "" {
+			if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
+				claudePolicy.UserMCPConfig = path
+				claudePolicy.UserServerURLs = native.ClaudeUserServerURLs(path, passThrough.Servers)
+			}
+		}
+	}
 
 	var operationTemp *localworkspace.OperationTemp
 	if e.TempBase != "" {
@@ -617,6 +635,9 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 			ExposeTurnStarted:     spec.OperationKind == "run.start",
 			ClaudePolicy:          claudePolicy,
 			Readiness:             readiness,
+		}
+		if spec.Provider == "codex" {
+			runSpec.CodexMCPServers = passThrough.Servers
 		}
 		prompt := spec.Prompt
 		if spec.PreviousSession != nil && spec.ResumeSessionID == "" && spec.OperationKind == "run.start" {

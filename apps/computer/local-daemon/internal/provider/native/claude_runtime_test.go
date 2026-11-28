@@ -350,7 +350,7 @@ func TestClaudeSettingsFollowContextWindow(t *testing.T) {
 	settingsFor := func(window int) (map[string]any, map[string]any) {
 		t.Helper()
 		var settings map[string]any
-		if err := json.Unmarshal([]byte(claudeSettings(window)), &settings); err != nil {
+		if err := json.Unmarshal([]byte(claudeSettings(window, nil)), &settings); err != nil {
 			t.Fatal(err)
 		}
 		env, _ := settings["env"].(map[string]any)
@@ -373,13 +373,13 @@ func TestClaudeSettingsFollowContextWindow(t *testing.T) {
 	if _, env := settingsFor(1000000); env["CLAUDE_CODE_DISABLE_1M_CONTEXT"] != nil {
 		t.Fatalf("1M settings env = %v", env)
 	}
-	if claudeSettings(0) != `{"attribution":{"commit":"","pr":""},"autoCompactWindow":200000,"autoMemoryEnabled":false,"cleanupPeriodDays":36500,"disableAgentView":true,"disableBundledSkills":true,"disableRemoteControl":true,"env":{"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS":"1","CLAUDE_CODE_DISABLE_CLAUDE_MDS":"1"},"syncClaudeAiPlugins":false,"syncClaudeAiSkills":false}` {
-		t.Fatalf("unknown window settings = %s", claudeSettings(0))
+	if claudeSettings(0, nil) != `{"attribution":{"commit":"","pr":""},"autoCompactWindow":200000,"autoMemoryEnabled":false,"cleanupPeriodDays":36500,"disableAgentView":true,"disableBundledSkills":true,"disableRemoteControl":true,"env":{"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS":"1","CLAUDE_CODE_DISABLE_CLAUDE_MDS":"1"},"syncClaudeAiPlugins":false,"syncClaudeAiSkills":false}` {
+		t.Fatalf("unknown window settings = %s", claudeSettings(0, nil))
 	}
 	// The settings are part of the argv a parked process keeps, so another
 	// window starts a new process.
 	shaped, _ := claudeBuildArgv(claudeQuietLogger(), claudeSpec(RunSpec{Model: "local", ContextWindow: 64896}))
-	if !slices.Equal(claudeFlagValue(shaped, "--settings"), []string{claudeSettings(64896)}) {
+	if !slices.Equal(claudeFlagValue(shaped, "--settings"), []string{claudeSettings(64896, nil)}) {
 		t.Fatalf("shaped argv = %v", shaped)
 	}
 }

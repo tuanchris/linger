@@ -59,6 +59,19 @@ func ClaudeSourceHome(environment map[string]string) string {
 	return ""
 }
 
+// ClaudeUserConfigFile is the Computer user's own Claude global config,
+// which holds their user-scope mcpServers: .claude.json in CLAUDE_CONFIG_DIR
+// when that is set, else in HOME. Empty when neither is set.
+func ClaudeUserConfigFile(environment map[string]string) string {
+	if value := strings.TrimSpace(environment["CLAUDE_CONFIG_DIR"]); value != "" {
+		return filepath.Join(value, ".claude.json")
+	}
+	if home := strings.TrimSpace(environment["HOME"]); home != "" {
+		return filepath.Join(home, ".claude.json")
+	}
+	return ""
+}
+
 func writePrivateRuntimeFile(path string, content []byte) error {
 	if err := privatefs.EnsureDir(filepath.Dir(path)); err != nil {
 		return err

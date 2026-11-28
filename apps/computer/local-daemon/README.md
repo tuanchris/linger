@@ -32,8 +32,9 @@ MCP policy, or Artifact publication. Those remain in TeamHub and Agent Service.
 
 `linger-computer` (`cmd/linger-computer`, implemented in `internal/computercli`)
 is the local control CLI: `login`, `auth status`, `daemon
-start|stop|restart|status|logs|runners|service`, `runtime check`, `doctor`, and
-`version`. It reads the config through `internal/computerconfig`, talks to the
+start|stop|restart|status|logs|runners|service`, `mcp list|show|allow|revoke`
+(see [Your own MCP servers](#your-own-mcp-servers)), `runtime check`,
+`doctor`, and `version`. It reads the config through `internal/computerconfig`, talks to the
 Daemon through `internal/linger/control`, and diagnoses Runtimes with the same
 `internal/provider` discovery the Daemon uses. It starts the Daemon found at
 `../daemon/linger-computer-daemon` beside its own bundle directory, or at
@@ -577,6 +578,89 @@ Computer user's own instruction files:
 
 The user's own Claude Skills and the Skills of plugins they installed are still
 offered to Agents (`internal/workspace/claude_skills.go`).
+
+### Your own MCP servers
+
+By default an Agent run connects only the Daemon's own MCP servers: Claude
+launches with `--strict-mcp-config`, and the Codex Context home's
+`config.toml` loses the user's `mcp_servers`, at the top level and in every
+profile. Pi and Antigravity always run that way.
+
+The person at the Computer can let one Agent's Claude and Codex runs use some
+of their own servers:
+
+```sh
+linger-computer mcp list                     # names in ~/.claude.json, claude.ai connectors, ~/.codex/config.toml
+linger-computer mcp allow <agent-id> playwright linear
+linger-computer mcp allow <agent-id> "claude.ai Gmail" --url 'https://gmail.mcp.claude.com/*'
+linger-computer mcp show [<agent-id>]
+linger-computer mcp revoke <agent-id> [<server>...] [--url <pattern>]...   # none named: all
+```
+
+`mcp list` prints names, transports and URL hosts only, never a command,
+argument, environment, header or URL path. The allowlist lives in
+`mcp-pass-through.json` in the state directory, an owner-only file
+(`{"agents":{"<agent-id>":{"servers":[...],"urls":[...]}}}`) that only
+`linger-computer mcp` writes and the Daemon reads again for every Operation,
+so a change applies from the Agent's next run without a restart. TeamHub and
+the wire never carry it, and an account switch or `doctor --prune` deletes it
+with the rest of the state. An unreadable file allows nothing. `computer` and
+`browser` are refused as names; a relay server the Daemon attaches wins a name
+it shares with an allowlisted server.
+
+- Claude: the user's own `.claude.json` (in `CLAUDE_CONFIG_DIR` when set, else
+  in `HOME`) becomes one more `--mcp-config` source ahead of the Daemon's, so
+  Claude reads the user's user-scope `mcpServers` in place and nothing is
+  copied; the Daemon's config comes last and wins a shared name. The managed
+  settings gain `allowedMcpServers`: every Daemon server by its loopback URL
+  (`http://127.0.0.1:*/mcp/*`), each allowlisted name as `serverName`, each
+  `--url` pattern as `serverUrl`, and the exact `url` of each allowlisted
+  `http` or `sse` server in the user's `.claude.json` as `serverUrl` (a URL
+  holding `*` is skipped); every other server, wherever it is defined, does
+  not connect. Once any `serverUrl` entry exists, and the Daemon's always
+  does, Claude admits a remote server only by URL, so a name alone would leave
+  an allowlisted `http` server unconnected. Claude accepts a `serverName` only of letters,
+  digits, `_` and `-`, so a name with other characters, such as a connector's
+  `claude.ai Gmail`, connects only through a `--url` pattern. The flag settings gain `disabledMcpjsonServers`
+  with the allowlisted names, so a workspace `.mcp.json` cannot redefine one.
+  Without `--strict-mcp-config` a workspace server whose URL matches the
+  loopback pattern or a `--url` pattern still connects; the tool policy below
+  refuses its tools.
+  A claude.ai connector connects only when a `--url` pattern matches its
+  upstream URL, never by name, and that needs Claude without
+  `--strict-mcp-config`, which an allowlist with a `--url` pattern drops; a
+  name-only allowlist keeps it. Plugin servers and project or local-scope
+  servers are not passed through.
+- Claude tool policy: `can_use_tool` and the PreToolUse hook refuse an
+  `mcp__*` call unless it is one of the Daemon's authorized tools or its
+  server is allowlisted by name (`mcp__<name with characters other than
+letters, digits, _ and - as _>__`). A `--url` pattern alone lets a connector
+  connect but none of its tools run, so allow a connector by both its URL
+  pattern and its name. A name the Run's own relay also uses names the
+  Daemon's server, so only that relay's authorized tools run. Pass-through
+  calls go through the same Room permission review as the Daemon's MCP tools.
+- Codex: the Context home keeps the allowlisted top-level entries of the
+  user's `mcp_servers` beside the Daemon's, which win a shared name; profile
+  `mcp_servers` are still dropped. On a reviewed run every kept server gets
+  `default_tools_approval_mode = "prompt"` and loses its per-tool `tools`
+  settings, so each call reaches the `PermissionRequest` review as the
+  Daemon's servers' do. The home keeps
+  `mcp_oauth_credentials_store = "file"`, so a server that signs in with
+  `codex mcp login` has no token there; servers that take their credential
+  from `env`, `bearer_token_env_var` or `http_headers` work.
+- Resident processes: the allowlist is part of the Claude managed settings and
+  so of the parked process's shape, and part of `codexMismatch`, so a parked
+  Claude or Codex process never serves an allowlist it was not launched with.
+  A changed definition of a kept Codex server reloads the process's MCP
+  servers. Parked processes belong to one Agent's Context home, so one Agent's
+  servers never reach another Agent's process.
+- A user stdio server starts in the Run's environment and working directory,
+  as the Runtime itself does, not in the user's login shell.
+
+Agents read what other people write in their Rooms, so anyone who can post in
+an Agent's Room can try to steer it toward the user's accounts through these
+servers. Keep each allowlist to the servers that Agent needs, prefer servers
+with narrow scopes, and revoke what it no longer uses.
 
 ## Shell text check
 

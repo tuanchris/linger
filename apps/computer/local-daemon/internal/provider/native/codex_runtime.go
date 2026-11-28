@@ -118,6 +118,7 @@ func (r *codexRuntime) startAttempt(overall context.Context, prompt string, spec
 	}
 	fresh := proc == nil
 	var config json.RawMessage
+	var keptDigest string
 	if fresh {
 		if err := codexResidents.stopKey(key, logger, spec.Readiness); err != nil {
 			return nil, err
@@ -126,7 +127,7 @@ func (r *codexRuntime) startAttempt(overall context.Context, prompt string, spec
 		if err != nil {
 			return nil, err
 		}
-		if err := codexProjectMCP(home, rewritten); err != nil {
+		if keptDigest, err = codexProjectMCP(home, rewritten, spec.CodexMCPServers, codexPromptsMCP(spec)); err != nil {
 			front.Close()
 			return nil, err
 		}
@@ -144,7 +145,7 @@ func (r *codexRuntime) startAttempt(overall context.Context, prompt string, spec
 		proc.mu.Unlock()
 		newFront, rewritten, err := codexPrepareFront(front, spec.MCPServers)
 		if err == nil {
-			err = codexProjectMCP(home, rewritten)
+			keptDigest, err = codexProjectMCP(home, rewritten, spec.CodexMCPServers, codexPromptsMCP(spec))
 		}
 		if err != nil {
 			newFront.Unbind()
@@ -163,7 +164,7 @@ func (r *codexRuntime) startAttempt(overall context.Context, prompt string, spec
 	}
 	op := newCodexOperation(proc, profile, spec, prompt, number, fresh, !fresh, logger)
 	op.fence = fence
-	op.mcpConfig, op.mcpHash = config, codexMCPHash(config)
+	op.mcpConfig, op.mcpHash = config, codexMCPHash(config, keptDigest)
 	proc.mu.Lock()
 	proc.op = op
 	proc.mu.Unlock()
@@ -178,6 +179,11 @@ func (r *codexRuntime) startAttempt(overall context.Context, prompt string, spec
 		close(attempt.outcome)
 	}()
 	return attempt, nil
+}
+
+// codexPromptsMCP reports a reviewed Run, whose MCP tools all ask first.
+func codexPromptsMCP(spec RunSpec) bool {
+	return spec.CodexPermissionHook != nil && spec.CodexPermissionHook.ReviewPermissions
 }
 
 // compatiblePrepared leaves a live compatible parked process alone when a

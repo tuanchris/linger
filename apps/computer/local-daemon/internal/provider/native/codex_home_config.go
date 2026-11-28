@@ -30,33 +30,65 @@ var (
 
 // codexProjectMCP writes the managed MCP set into <home>/config.toml,
 // replacing the mcp_servers namespace and the MCP OAuth credential store and
-// keeping every other key. All file access stays inside home.
-func codexProjectMCP(home string, raw json.RawMessage) error {
+// keeping every other key. The user's own top-level servers named in keep
+// stay beside the managed ones, which win a name both use; the projection
+// rewrote config.toml from the user's for this Operation, so they are the
+// user's current definitions. With prompt, a reviewed Run's, every kept tool
+// asks first, as the managed servers' do, whatever the user's own approval
+// settings say. It returns a digest of the kept servers, empty when it keeps
+// none. All file access stays inside home.
+func codexProjectMCP(home string, raw json.RawMessage, keep []string, prompt bool) (string, error) {
 	raw = mcpNamespace(raw)
 	if strings.TrimSpace(home) == "" {
-		return errCodexMissingHome
+		return "", errCodexMissingHome
 	}
 	servers, err := codexProjectedServers(raw)
 	if err != nil {
-		return err
+		return "", err
 	}
 	root, err := os.OpenRoot(home)
 	if err != nil {
-		return fmt.Errorf("open Codex home: %w", err)
+		return "", fmt.Errorf("open Codex home: %w", err)
 	}
 	defer root.Close()
 	data, err := codexReadConfig(root)
 	if err != nil {
-		return err
+		return "", err
 	}
 	config := map[string]any{}
 	if len(data) > 0 {
 		if err := toml.Unmarshal(data, &config); err != nil {
-			return fmt.Errorf("decode Codex configuration: %w", err)
+			return "", fmt.Errorf("decode Codex configuration: %w", err)
 		}
 	}
+	kept := map[string]any{}
+	if user, ok := config["mcp_servers"].(map[string]any); ok {
+		for _, name := range keep {
+			server, ok := user[name].(map[string]any)
+			if !ok {
+				continue
+			}
+			if prompt {
+				server["default_tools_approval_mode"] = "prompt"
+				delete(server, "tools")
+			}
+			kept[name] = server
+		}
+	}
+	keptDigest := ""
+	if len(kept) > 0 {
+		encoded, err := toml.Marshal(kept)
+		if err != nil {
+			return "", fmt.Errorf("encode Codex configuration: %w", err)
+		}
+		sum := sha256.Sum256(encoded)
+		keptDigest = hex.EncodeToString(sum[:])
+	}
 	codexDropMCPServers(config)
-	config["mcp_servers"] = servers
+	for name, server := range servers {
+		kept[name] = server
+	}
+	config["mcp_servers"] = kept
 	// Every managed server carries its access in its URL or headers, never
 	// OAuth. The default store asks the OS keyring for each URL server, and
 	// on Linux a session bus whose Secret Service never answers blocks the
@@ -64,9 +96,9 @@ func codexProjectMCP(home string, raw json.RawMessage) error {
 	config[codexOAuthStoreKey] = "file"
 	encoded, err := toml.Marshal(config)
 	if err != nil {
-		return fmt.Errorf("encode Codex configuration: %w", err)
+		return "", fmt.Errorf("encode Codex configuration: %w", err)
 	}
-	return codexReplaceConfig(root, encoded)
+	return keptDigest, codexReplaceConfig(root, encoded)
 }
 
 // codexReadConfig returns config.toml, or nothing when it does not exist.
@@ -232,9 +264,14 @@ func codexTOMLValue(value any) any {
 	return value
 }
 
-// codexMCPHash identifies the MCP config a process was given.
-func codexMCPHash(raw json.RawMessage) string {
+// codexMCPHash identifies the MCP config a process was given: the managed
+// set and the digest of the user's servers kept beside it, so a reused
+// process reloads when either changes.
+func codexMCPHash(raw json.RawMessage, keptDigest string) string {
 	sum := sha256.Sum256(bytes.TrimSpace(mcpNamespace(raw)))
+	if keptDigest != "" {
+		sum = sha256.Sum256([]byte(hex.EncodeToString(sum[:]) + "\x00" + keptDigest))
+	}
 	return hex.EncodeToString(sum[:])
 }
 

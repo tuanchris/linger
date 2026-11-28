@@ -33,7 +33,9 @@ func (p *codexProcess) residentAttrs() []any {
 }
 
 // codexMismatch names, in reporting order, what keeps a parked process from
-// serving an Operation. A change of MCP servers alone stays compatible.
+// serving an Operation. A change of the daemon's MCP servers alone stays
+// compatible; a change of the user's own servers the Agent may use does not,
+// so a process never serves an allowlist it was not launched with.
 // Skills count only as the Daemon delivered them, never as Codex or an Agent
 // later wrote them; the account is read again for every check.
 func codexMismatch(profile Profile, spec RunSpec, executable string) func(*codexProcess) []string {
@@ -54,6 +56,7 @@ func codexMismatch(profile Profile, spec RunSpec, executable string) func(*codex
 		add(p.authPrint != codexAuthFingerprint(home), "auth")
 		add(p.skillPrint != profile.ResidentSkillDigest, "skills")
 		add(p.withoutWebTools != spec.WithoutNativeWebTools, "web_tools")
+		add(!slices.Equal(p.passThrough, spec.CodexMCPServers), "mcp_pass_through")
 		return fields
 	}
 }
