@@ -17,9 +17,31 @@ if (live && recorder) throw new Error("Worker roles are exclusive");
 const production = process.env.NODE_ENV === "production";
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  let shuttingDown = false;
+  const requestGracefulShutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    if (process.platform === "win32") {
+      // Windows lacks POSIX SIGTERM delivery to JS listeners; emit in-process
+      // so @livekit/agents drains and flushes active jobs before exiting.
+      if (!process.emit("SIGTERM", "SIGTERM")) process.exit(143);
+      return;
+    }
+    process.kill(process.pid, "SIGTERM");
+  };
   // A supervisor crash closes IPC; flush recording before the replacement starts.
-  if (process.connected)
-    process.once("disconnect", () => process.kill(process.pid, "SIGTERM"));
+  if (process.connected) {
+    process.once("disconnect", requestGracefulShutdown);
+    process.on("message", (message) => {
+      if (
+        typeof message === "object" &&
+        message !== null &&
+        (message as { type?: unknown }).type === "linger.drain"
+      ) {
+        requestGracefulShutdown();
+      }
+    });
+  }
   // The LiveKit CLI rejects options it does not define.
   process.argv = process.argv.filter(
     (argument) => argument !== "--recorder" && argument !== "--live",

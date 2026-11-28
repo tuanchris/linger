@@ -609,4 +609,77 @@ describe("VoiceTrackWorker identities", () => {
       observations.slice(beforeRestart).map((event) => event.media_epoch),
     ).toEqual(observations.slice(beforeRestart).map(() => 1));
   });
+
+  it("propagates asrFlushTimeoutMs to DictationASRStream", async () => {
+    const observations: { kind: string; failure_code?: string }[] = [];
+    const client = {
+      claimMediaEpoch: vi.fn(async () => ({ media_epoch: 0 })),
+      reportObservation: vi.fn(
+        async (obs: { kind: string; failure_code?: string }) => {
+          observations.push(obs);
+          return { accepted: true, voice_session_status: "active" };
+        },
+      ),
+    };
+    const provider = {
+      open: async (signal: AbortSignal) => {
+        let end!: () => void;
+        const done = new Promise<void>((resolve) => {
+          end = resolve;
+        });
+        signal.addEventListener("abort", () => end(), { once: true });
+        return {
+          sendPCM: async () => undefined,
+          finalize: async () => undefined,
+          // Never finishes within the configured 60ms flush timeout.
+          finish: async () =>
+            new Promise<void>((resolve) => {
+              signal.addEventListener("abort", () => resolve(), { once: true });
+            }),
+          close: async () => end(),
+          async *events() {
+            await done;
+            yield* [];
+          },
+        };
+      },
+    };
+    const worker = new VoiceTrackWorker(client as never, provider, undefined, {
+      asrFlushTimeoutMs: 60,
+    });
+    (worker as unknown as { dictation: boolean }).dictation = true;
+    let sent = false;
+    const input = {
+      waitForFirstFrame: async () => undefined,
+      oldestRetainedAtMs: () => 1000,
+      firstFrameAtMs: () => 1000,
+      takeDroppedSamples: () => 0,
+      next: async () => {
+        if (sent) return undefined;
+        sent = true;
+        return {
+          data: new Int16Array(1600),
+          samplesPerChannel: 1600,
+          sampleRate: 16000,
+        };
+      },
+      stop: () => undefined,
+    };
+    const controller = new AbortController();
+    const startedAt = Date.now();
+    await expect(
+      (
+        worker as unknown as { consume(...args: unknown[]): Promise<void> }
+      ).consume(
+        { room: {} },
+        "voice_session_dictation_timeout",
+        {},
+        input,
+        { attributes: {} },
+        controller.signal,
+        { input, controller, track: {}, commits: [] },
+      ),
+    ).rejects.toMatchObject({ code: "dictation_unconfirmed" });
+    expect(Date.now() - startedAt).toBeLessThan(2_000);
+  });
 });

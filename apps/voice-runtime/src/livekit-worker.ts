@@ -321,7 +321,11 @@ export class VoiceTrackWorker {
     try {
       const opened = await withTimeout<ASRStream>(
         this.dictation
-          ? DictationASRStream.open(this.asr, controller.signal)
+          ? DictationASRStream.open(
+              this.asr,
+              controller.signal,
+              this.asrFlushTimeoutMs,
+            )
           : this.asr.open(controller.signal),
         5_000,
         "ASR connection timed out",
@@ -984,17 +988,29 @@ function waitForAbortableDelay(delayMs: number, signal: AbortSignal) {
   });
 }
 
-export function voiceTrackFailureCode(error: unknown): string {
+export function voiceTrackFailureCode(error: unknown, depth = 0): string {
+  if (depth > 4) return "unknown";
   if (error instanceof TeamHubVoiceRuntimeError)
     return `teamhub_http_${error.status}`;
   if (!(error instanceof Error)) return "unknown";
   if (error instanceof VoiceFailure) return error.code;
+  if (error instanceof AggregateError) {
+    for (const nested of error.errors) {
+      const nestedCode = voiceTrackFailureCode(nested, depth + 1);
+      if (nestedCode !== "unknown") return nestedCode;
+    }
+  }
   const code = "code" in error ? error.code : undefined;
-  if (typeof code !== "string") return "unknown";
-  return (
-    networkFailureCodes[code] ??
-    (tlsErrorCode.test(code) ? "network_tls" : "unknown")
-  );
+  if (typeof code === "string") {
+    return (
+      networkFailureCodes[code] ??
+      (tlsErrorCode.test(code) ? "network_tls" : "unknown")
+    );
+  }
+  if ("cause" in error && error.cause !== undefined) {
+    return voiceTrackFailureCode(error.cause, depth + 1);
+  }
+  return "unknown";
 }
 
 // Node's system error codes for a connection that never reached the provider.
