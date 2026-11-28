@@ -227,15 +227,6 @@ def run_codex_turn(
                 "-c",
                 'mcp_servers.computer.default_tools_approval_mode="approve"',
             ]
-        args += [
-            "app-server",
-            "--disable",
-            "plugins",
-            "--disable",
-            "goals",
-            "--listen",
-            "stdio://",
-        ]
         for opt in [
             "tool_output_token_limit=12000",
             "features.memories=false",
@@ -249,15 +240,23 @@ def run_codex_turn(
             "agents.enabled=false",
         ]:
             args += ["-c", opt]
-        thread_config = {
-            "model_reasoning_effort": effort,
-            "mcp_servers": {
+        args += [
+            "app-server",
+            "--disable",
+            "plugins",
+            "--disable",
+            "goals",
+            "--listen",
+            "stdio://",
+        ]
+        thread_config = {"model_reasoning_effort": effort}
+        if not sys.platform.startswith("linux") and linger_endpoint:
+            thread_config["mcp_servers"] = {
                 "computer": {
                     "url": linger_endpoint,
                     "default_tools_approval_mode": "approve",
                 }
-            },
-        }
+            }
         approval_policy = "on-request"
     else:
         linux_mcp = None
