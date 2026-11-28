@@ -15,12 +15,12 @@ import json
 import os
 
 base_ref = args.get("base_ref", "origin/main")
-win_host = args.get("win_host", "ASUS@192.168.20.234")
-linux_host = args.get("linux_host", "junwen@192.168.10.117")
+win_host = args.get("win_host") or os.environ.get("LINGER_BENCH_WIN_HOST", "")
+linux_host = args.get("linux_host") or os.environ.get("LINGER_BENCH_LINUX_HOST", "")
 tier_scope = args.get("tier_scope", "quick")
 win_browser = args.get("win_browser", "auto")
 auto_fix = bool(args.get("auto_fix", False))
-suite20_dir = args.get("suite20_dir", "")
+suite20_dir = args.get("suite20_dir") or os.environ.get("LINGER_BENCH_SUITE20_DIR", "")
 repo_root = args.get("repo_root") or os.getcwd()
 
 STAGE_SCHEMA = {

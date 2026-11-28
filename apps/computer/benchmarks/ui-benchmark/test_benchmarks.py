@@ -526,11 +526,40 @@ class RunnerAndWorkflowSafetyTest(unittest.TestCase):
             self.assertTrue(rev2["target_ok"])
             self.assertEqual(rev2["review_status"], "verified")
 
+            # Native fixture interaction in fixture-events.jsonl verifies index-based AT-SPI UI calls.
+            t3 = Path(tmp) / "native-events"
+            t3.mkdir()
+            (t3 / "fixture-events.jsonl").write_text(
+                json.dumps({"event": "shown", "title": "Linger GTK Form"}) + "\n"
+                + json.dumps({"event": "save", "matched": True}) + "\n",
+                encoding="utf-8",
+            )
+            native_res = dict(base_res, activity=[{"tool": "ui_exec", "arguments": "await ui.computer.click_element({element: 3})"}])
+            run_ab.write_trial_files(t3, "linger", 1, "prompt", native_res, expected_targets=["Linger GTK Form"])
+            rev3 = json.loads((t3 / "review.json").read_text(encoding="utf-8"))
+            self.assertTrue(rev3["target_ok"])
+            self.assertEqual(rev3["review_status"], "verified")
+
+            # Upstream MacArena native cases emit no URL/title targets in ready.json; UI activity verifies them.
+            t4 = Path(tmp) / "macarena"
+            t4.mkdir()
+            run_ab.write_trial_files(t4, "linger", 1, "prompt", native_res, expected_targets=[])
+            rev4 = json.loads((t4 / "review.json").read_text(encoding="utf-8"))
+            self.assertTrue(rev4["target_ok"])
+            self.assertEqual(rev4["review_status"], "verified")
+
+            # Tier 1 native window_binding_ok must require real UI evidence, not just ready=True.
+            self.assertFalse(run_ab._verify_window_binding([], {"ready": True, "title": "Routing test"}, t3))
+            self.assertTrue(run_ab._verify_window_binding(native_res["activity"], {"ready": True, "title": "Routing test"}, t3))
+
     def test_release_gate_workflow_syntax_and_verdict_guards(self):
         src = (ROOT / "workflows" / "three_os_release_gate.py").read_text(encoding="utf-8")
+        wf_json = (ROOT / "workflows" / "workflow.json").read_text(encoding="utf-8")
         self.assertNotIn("WORKSPACES", src)
         self.assertIn("final_blockers", src)
         self.assertIn('cleanup_ok") is True', src)
+        self.assertNotIn("192.168.", src)
+        self.assertNotIn("192.168.", wf_json)
 
 
 if __name__ == "__main__":

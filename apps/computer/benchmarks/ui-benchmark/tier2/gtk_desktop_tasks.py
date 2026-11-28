@@ -27,7 +27,7 @@ def _append_event(journal_path, event, **fields):
         print(json.dumps(dict(ns=time.time_ns(), event=event, **fields)), file=handle, flush=True)
 
 
-def run_editor_form(out_dir, output_file, title, prompt_text, expected_text, stop):
+def run_editor_form(out_dir, output_file, title, prompt_text, expected_text, stop, on_ready=None):
     """Show a GTK3 window with a prompt label, text entry, and Save button."""
     gtk, gobj, glib, fn = _load_gtk()
     p, s, i, u = ct.c_void_p, ct.c_char_p, ct.c_int, ct.c_uint
@@ -72,6 +72,8 @@ def run_editor_form(out_dir, output_file, title, prompt_text, expected_text, sto
     connect(save_btn, b"clicked", on_save, None, None, 0)
     fn(gtk, "gtk_widget_show_all", None, p)(window)
     _append_event(journal, "shown", title=title, pid=os.getpid())
+    if on_ready is not None:
+        on_ready()
 
     main_iteration = fn(gtk, "gtk_main_iteration_do", i, i)
     events_pending = fn(gtk, "gtk_events_pending", i)
@@ -81,7 +83,7 @@ def run_editor_form(out_dir, output_file, title, prompt_text, expected_text, sto
         stop.wait(0.01)
 
 
-def run_two_window_transfer(out_dir, source_title, target_title, token_text, completion_code, output_file, stop):
+def run_two_window_transfer(out_dir, source_title, target_title, token_text, completion_code, output_file, stop, on_ready=None):
     """Show two GTK3 windows (source read-only + target form) for window-switch / clipboard tasks."""
     gtk, gobj, glib, fn = _load_gtk()
     p, s, i, u = ct.c_void_p, ct.c_char_p, ct.c_int, ct.c_uint
@@ -140,6 +142,8 @@ def run_two_window_transfer(out_dir, source_title, target_title, token_text, com
     fn(gtk, "gtk_widget_show_all", None, p)(dst_win)
     _append_event(journal, "shown", title=source_title, pid=os.getpid())
     _append_event(journal, "shown", title=target_title, pid=os.getpid())
+    if on_ready is not None:
+        on_ready()
 
     main_iteration = fn(gtk, "gtk_main_iteration_do", i, i)
     events_pending = fn(gtk, "gtk_events_pending", i)

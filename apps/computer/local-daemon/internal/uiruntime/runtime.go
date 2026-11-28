@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -428,28 +429,34 @@ func (r *Runtime) reap(c *child) error {
 }
 func (r *Runtime) reapContext(ctx context.Context, c *child) error {
 	var err error
+	var poison bool
 	select {
 	case <-c.exited:
 		// process.Run joins cleanup failures. Only a direct exit error from an
 		// intentionally stopped child is benign; a joined error remains unknown.
+		// If cmd.Start failed before creating a child process, no orphan exists.
 		if c.err != nil && c.err != context.Cause(c.ctx) { //nolint:errorlint // A wrapped cause may also contain a cleanup failure.
-			if _, ok := c.err.(*exec.ExitError); !ok { //nolint:errorlint // Only a bare exit error confirms cleanup.
+			if c.cmd.Process == nil {
+				err = c.err
+			} else if _, ok := c.err.(*exec.ExitError); !ok { //nolint:errorlint // Only a bare exit error confirms cleanup.
 				err = errors.Join(ErrCleanupUnconfirmed, c.err)
+				poison = true
 			}
 		}
 	case <-ctx.Done():
 		err = errors.Join(ErrCleanupUnconfirmed, context.Cause(ctx))
+		poison = true
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if err != nil {
+	if poison {
 		r.poisoned = err
 		return err
 	}
 	if r.child == c {
 		r.child = nil
 	}
-	return nil
+	return err
 }
 
 type message struct {
@@ -505,17 +512,35 @@ func (r *Runtime) ensureChild(hard, scheduling context.Context) (*child, error) 
 	if err != nil {
 		return nil, fmt.Errorf("open bundled UI engine: %w", err)
 	}
+	// Write the embedded wrapper to a private temp file instead of passing it
+	// via -e on argv, which exceeds Windows CreateProcessW's 32,767-char limit.
+	scriptDir, err := os.MkdirTemp("", "linger-ui-runtime-*")
+	if err != nil {
+		return nil, fmt.Errorf("create UI runtime script dir: %w", err)
+	}
+	scriptFile := filepath.Join(scriptDir, "runtime.mjs")
+	if err := os.WriteFile(scriptFile, []byte(script), 0o600); err != nil {
+		_ = os.RemoveAll(scriptDir)
+		return nil, fmt.Errorf("write UI runtime script: %w", err)
+	}
+	scriptPath, err := finalpath.Resolve(scriptFile)
+	if err != nil {
+		_ = os.RemoveAll(scriptDir)
+		return nil, fmt.Errorf("resolve UI runtime script: %w", err)
+	}
 	cfg, _ := json.Marshal(map[string]any{"engineDirectory": engineDir, "platform": runtime.GOOS, "heapBytes": r.opts.Limits.HeapMiB * 1024 * 1024, "maxProtocolBytes": r.opts.Limits.MaxProtocolBytes, "maxOutputBytes": r.opts.Limits.MaxOutputBytes, "maxCalls": r.opts.Limits.MaxCalls, "rssBytes": r.opts.Limits.RSSMiB * 1024 * 1024, "pumpMs": r.opts.Limits.PumpTimeout.Milliseconds()})
-	cmd := exec.Command(r.opts.NodePath, "--permission", "--allow-fs-read="+engineDir, "--no-addons", "--max-old-space-size="+strconv.Itoa(r.opts.Limits.HeapMiB), "--input-type=module", "-e", script, string(cfg))
+	cmd := exec.Command(r.opts.NodePath, "--permission", "--allow-fs-read="+engineDir, "--allow-fs-read="+scriptPath, "--no-addons", "--max-old-space-size="+strconv.Itoa(r.opts.Limits.HeapMiB), scriptPath, string(cfg))
 	cmd.Env = []string{}
 	cmd.Stderr = io.Discard
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
+		_ = os.RemoveAll(scriptDir)
 		return nil, err
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		_ = stdin.Close()
+		_ = os.RemoveAll(scriptDir)
 		return nil, err
 	}
 	childCtx, cancel := context.WithCancel(r.life)
@@ -528,6 +553,7 @@ func (r *Runtime) ensureChild(hard, scheduling context.Context) (*child, error) 
 		c.err = process.Run(childCtx, cmd, time.Second)
 		_ = stdin.Close()
 		_ = stdout.Close()
+		_ = os.RemoveAll(scriptDir)
 		close(c.exited)
 	}()
 	select {

@@ -32,6 +32,7 @@ type agentBrowserSession struct {
 	output     string
 	inUse      bool
 	idle       *time.Timer
+	idleGen    uint64
 }
 
 func agentBrowserKey(agentID, workingDir string, nb *nativeBrowser) string {
@@ -50,13 +51,16 @@ func (m *Manager) checkoutAgentBrowser(ctx context.Context, op *operation, nb *n
 	existing := m.agentBrowserSessions[key]
 	if existing != nil && !existing.inUse && existing.browser == nb && !existing.client.closed() && !existing.proxy.isUnknown() {
 		existing.inUse = true
+		existing.idleGen++
 		if existing.idle != nil {
 			existing.idle.Stop()
+			existing.idle = nil
 		}
 		m.mu.Unlock()
 		return existing, true, nil
 	}
 	if existing != nil && !existing.inUse {
+		existing.idleGen++
 		delete(m.agentBrowserSessions, key)
 	} else {
 		existing = nil
@@ -73,14 +77,20 @@ func (m *Manager) checkoutAgentBrowser(ctx context.Context, op *operation, nb *n
 		return nil, false, err
 	}
 	proxy.resume()
-	directory := filepath.Join(m.options.StateDirectory, "computer-tools", "agent-browser-sessions", key)
-	if err := privatefs.EnsureDir(directory); err != nil {
+	sessionsRoot := filepath.Join(m.options.StateDirectory, "computer-tools", "agent-browser-sessions")
+	if err := privatefs.EnsureDir(sessionsRoot); err != nil {
+		_ = proxy.close()
+		return nil, false, err
+	}
+	directory, err := os.MkdirTemp(sessionsRoot, key+"-*")
+	if err != nil {
 		_ = proxy.close()
 		return nil, false, err
 	}
 	socketsDir, err := playwrightSocketsDir()
 	if err != nil {
 		_ = proxy.close()
+		_ = os.RemoveAll(directory)
 		return nil, false, err
 	}
 	output := filepath.Join(op.spec.WorkingDirectory, ".linger", "browser-output", "agent-"+key)
@@ -108,6 +118,7 @@ func (m *Manager) checkoutAgentBrowser(ctx context.Context, op *operation, nb *n
 		if !errors.Is(err, mcpproxy.ErrCleanupUnconfirmed) {
 			_ = proxy.close()
 			_ = os.RemoveAll(socketsDir)
+			_ = os.RemoveAll(directory)
 		}
 		if client != nil {
 			return session, false, err
@@ -143,20 +154,23 @@ func (m *Manager) releaseAgentBrowser(session *agentBrowserSession, healthy bool
 	session.inUse = false
 	shared := m.agentBrowserSessions[session.key] == session
 	if healthy && shared && !m.closingAgentBrowser {
-		session.idle = time.AfterFunc(agentBrowserIdle, func() { m.expireAgentBrowser(session) })
+		session.idleGen++
+		gen := session.idleGen
+		session.idle = time.AfterFunc(agentBrowserIdle, func() { m.expireAgentBrowser(session, gen) })
 		m.mu.Unlock()
 		return nil
 	}
 	if shared {
+		session.idleGen++
 		delete(m.agentBrowserSessions, session.key)
 	}
 	m.mu.Unlock()
 	return session.close()
 }
 
-func (m *Manager) expireAgentBrowser(session *agentBrowserSession) {
+func (m *Manager) expireAgentBrowser(session *agentBrowserSession, gen uint64) {
 	m.mu.Lock()
-	if session.inUse || m.agentBrowserSessions[session.key] != session {
+	if session.inUse || session.idleGen != gen || m.agentBrowserSessions[session.key] != session {
 		m.mu.Unlock()
 		return
 	}

@@ -1477,7 +1477,12 @@ func (c *cuaSession) withWindowState(ctx context.Context, toolName string, argum
 	if sleepContext(ctx, windowViewDelay) != nil && visual == "" {
 		return result
 	}
-	read := func(args map[string]any) []json.RawMessage {
+	type readOutcome struct {
+		content     []json.RawMessage
+		sinceStatus string
+		reindexed   bool
+	}
+	readMeta := func(args map[string]any) readOutcome {
 		args["pid"], args["window_id"], args["session"] = pid, window, arguments["session"]
 		data, err := c.client.request(ctx, "tools/call", map[string]any{"name": "get_window_state", "arguments": args})
 		if err == nil && args["include_accessibility_tree"] != false {
@@ -1487,16 +1492,23 @@ func (c *cuaSession) withWindowState(ctx context.Context, toolName string, argum
 			IsError    bool              `json:"isError"`
 			Content    []json.RawMessage `json:"content"`
 			Structured struct {
-				Degraded string `json:"degraded_reason"`
+				Degraded    string `json:"degraded_reason"`
+				SinceStatus string `json:"since_status"`
+				TreeDiff    string `json:"tree_diff"`
 			} `json:"structuredContent"`
 		}
 		if err != nil || json.Unmarshal(data, &view) != nil || view.IsError || (visual == "" && view.Structured.Degraded != "") {
-			return nil
+			return readOutcome{}
 		}
-		return view.Content
+		reindexed := view.Structured.SinceStatus == "reindexed" || strings.HasPrefix(view.Structured.TreeDiff, "reindexed:")
+		return readOutcome{content: view.Content, sinceStatus: view.Structured.SinceStatus, reindexed: reindexed}
+	}
+	read := func(args map[string]any) []json.RawMessage {
+		return readMeta(args).content
 	}
 	var added []json.RawMessage
 	wasReindexed := false
+	wasUnchanged := false
 	if visual != "" {
 		merged["visual_status"] = json.RawMessage(`"unavailable"`)
 		if ctx.Err() == nil {
@@ -1507,10 +1519,14 @@ func (c *cuaSession) withWindowState(ctx context.Context, toolName string, argum
 			// Request a compact delta when a baseline exists for this window;
 			// ui.window() merges delta rows into its cached tree. Fall back to
 			// a full tree if the delta fails or reindexes.
-			added = read(map[string]any{"include_screenshot": false, "since": "latest", "max_elements": float64(500), "timeout_ms": float64(windowReadTimeoutMs)})
-			if added != nil && contentHasReindexed(added) {
-				wasReindexed = true
-				added = nil
+			delta := readMeta(map[string]any{"include_screenshot": false, "since": "latest", "max_elements": float64(500), "timeout_ms": float64(windowReadTimeoutMs)})
+			if delta.content != nil {
+				if delta.reindexed {
+					wasReindexed = true
+				} else {
+					added = delta.content
+					wasUnchanged = delta.sinceStatus == "no_change"
+				}
 			}
 		}
 		if added == nil {
@@ -1537,7 +1553,7 @@ func (c *cuaSession) withWindowState(ctx context.Context, toolName string, argum
 		note, _ := json.Marshal(map[string]string{"type": "text", "text": "COMPUTER_VIEW_UNAVAILABLE: the window could not be read after this input, so its effect is not shown; read it with get_window_state before relying on the effect."})
 		added = []json.RawMessage{note}
 	}
-	if c.shouldProbeOwnedWindows(runtime.GOOS, toolName, pid, readUnavailable, wasReindexed, added) {
+	if c.shouldProbeOwnedWindows(runtime.GOOS, toolName, pid, readUnavailable, wasReindexed, wasUnchanged) {
 		if ownedNotes := c.detectNewOwnedWindows(ctx, runtime.GOOS, pid, window, arguments["session"]); len(ownedNotes) > 0 {
 			added = append(added, ownedNotes...)
 		}
@@ -1548,33 +1564,6 @@ func (c *cuaSession) withWindowState(ctx context.Context, toolName string, argum
 		return combined
 	}
 	return compactScreenshots(combined)
-}
-
-func contentHasReindexed(parts []json.RawMessage) bool {
-	for _, part := range parts {
-		var text struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		}
-		if json.Unmarshal(part, &text) == nil && text.Type == "text" && strings.Contains(text.Text, "reindexed:") {
-			return true
-		}
-	}
-	return false
-}
-
-func contentUnchanged(parts []json.RawMessage) bool {
-	for _, part := range parts {
-		var text struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		}
-		if json.Unmarshal(part, &text) == nil && text.Type == "text" &&
-			(strings.Contains(text.Text, "since_status=no_change") || strings.Contains(text.Text, "no change since")) {
-			return true
-		}
-	}
-	return false
 }
 
 func (c *cuaSession) hasWinKnown(pid any) bool {
@@ -1592,7 +1581,7 @@ func (c *cuaSession) hasWinKnown(pid any) bool {
 // list_windows has established a baseline for pid, only for actions that can
 // open dialogs, and only when the target window's readback was empty,
 // unchanged, or reindexed.
-func (c *cuaSession) shouldProbeOwnedWindows(platform, toolName string, pid any, readUnavailable, wasReindexed bool, added []json.RawMessage) bool {
+func (c *cuaSession) shouldProbeOwnedWindows(platform, toolName string, pid any, readUnavailable, wasReindexed, wasUnchanged bool) bool {
 	if platform != "windows" || !c.hasWinKnown(pid) {
 		return false
 	}
@@ -1601,7 +1590,7 @@ func (c *cuaSession) shouldProbeOwnedWindows(platform, toolName string, pid any,
 	default:
 		return false
 	}
-	return readUnavailable || wasReindexed || contentUnchanged(added)
+	return readUnavailable || wasReindexed || wasUnchanged
 }
 
 // recordWindowsKnown remembers visible top-level window IDs per pid from

@@ -217,7 +217,9 @@ func (c *cuaSession) launchWindowsAgentBrowser(ctx context.Context, selector str
 
 	window, err := c.waitWindowsAgentBrowserWindow(ctx, b, before, site)
 	if err != nil {
-		return nil, err
+		// The browser process was already spawned; classify wait failure as an
+		// unknown outcome so retries do not launch duplicate browser windows.
+		return nil, fmt.Errorf("%w: %w", errOutcomeUnknown, err)
 	}
 	c.op.manager.setSharedWindow(b.Key, int(window.PID), window.WindowID)
 	c.holdAgentChromeWindow(int(window.PID), window.WindowID, 1, window.Title)

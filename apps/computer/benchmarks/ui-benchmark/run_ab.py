@@ -738,9 +738,45 @@ def extract_expected_targets(ready_info: dict | None) -> list[str]:
     return list(dict.fromkeys(targets))
 
 
-def _verify_target_activity(activity: list[dict], expected_targets: list[str] | None) -> bool | None:
-    """Return True if recorded tool call arguments reference an assigned target, else None (pending review)."""
-    if not expected_targets or not activity:
+def _has_fixture_interaction(trial_dir: Path | None) -> bool:
+    """Return True if the fixture journal recorded an interactive UI event (beyond mere startup)."""
+    if trial_dir is None:
+        return False
+    journal = trial_dir / "fixture-events.jsonl"
+    if not journal.is_file():
+        return False
+    try:
+        for line in journal.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            ev = json.loads(line)
+            if ev.get("event") not in (None, "", "shown", "ready"):
+                return True
+    except (OSError, ValueError):
+        return False
+    return False
+
+
+def _has_ui_activity(activity: list[dict]) -> bool:
+    """Return True if at least one public UI/browser/computer tool call was recorded."""
+    disallowed = {"commandExecution", "fileChange", "exec_command", "shell", "apply_patch"}
+    for ev in activity:
+        tool = ev.get("tool") or ""
+        ev_type = ev.get("type") or ""
+        if tool in disallowed or ev_type in disallowed:
+            continue
+        if tool or ev_type == "mcpToolCall":
+            return True
+    return False
+
+
+def _verify_target_activity(
+    activity: list[dict],
+    expected_targets: list[str] | None,
+    trial_dir: Path | None = None,
+) -> bool | None:
+    """Return True if recorded tool activity or fixture interaction confirms target UI use, else None."""
+    if not activity or not _has_ui_activity(activity):
         return None
     haystacks: list[str] = []
     for ev in activity:
@@ -748,13 +784,38 @@ def _verify_target_activity(activity: list[dict], expected_targets: list[str] | 
             val = ev.get(field)
             if isinstance(val, str) and val:
                 haystacks.append(val.lower())
-    if not haystacks:
-        return None
     combined = "\n".join(haystacks)
-    for target in expected_targets:
-        if target.lower() in combined:
+    if expected_targets:
+        for target in expected_targets:
+            if target.lower() in combined:
+                return True
+        if _has_fixture_interaction(trial_dir):
             return True
-    return None
+        return None
+    # Upstream native suites (e.g. MacArena suite20) emit ready.json without
+    # url/title/app metadata and verify GUI side effects independently.
+    return True
+
+
+def _verify_window_binding(
+    activity: list[dict],
+    ready_info: dict | None,
+    trial_dir: Path | None = None,
+) -> bool:
+    """Verify Tier 1 native tasks targeted the assigned window via recorded activity or fixture events."""
+    if not isinstance(ready_info, dict) or ready_info.get("ready") is not True:
+        return False
+    if not _has_ui_activity(activity):
+        return False
+    if _has_fixture_interaction(trial_dir):
+        return True
+    candidates = extract_expected_targets(ready_info)
+    pid = ready_info.get("pid")
+    if isinstance(pid, int) and pid > 0:
+        candidates.append(str(pid))
+    if not candidates:
+        return False
+    return _verify_target_activity(activity, candidates, trial_dir=trial_dir) is True
 
 
 def _run_report_cmd(cmd: list[str], env: dict[str, str] | None = None) -> str:
@@ -784,7 +845,7 @@ def write_trial_files(
     scope_ok = not any(
         ev.get("type") in disallowed or ev.get("tool") in disallowed for ev in result["activity"]
     )
-    target_ok = _verify_target_activity(result["activity"], expected_targets)
+    target_ok = _verify_target_activity(result["activity"], expected_targets, trial_dir=trial_dir)
     review_status = "verified" if (scope_ok and target_ok is True) else "pending"
     prompt_sha256 = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
     trial_json = {
@@ -890,7 +951,7 @@ def run_tier1(args, host_bin: Path | None, cua_path: str):
                     )
                     extra_meta = {"task": case_id}
                     if not manifest[case_id].get("port"):
-                        extra_meta["window_binding_ok"] = ready_info.get("ready") is True
+                        extra_meta["window_binding_ok"] = _verify_window_binding(res["activity"], ready_info, trial_dir)
                     write_trial_files(
                         trial_dir,
                         arm,
@@ -916,8 +977,9 @@ def run_tier1(args, host_bin: Path | None, cua_path: str):
                     shutil.rmtree(agent_cwd, ignore_errors=True)
 
     # Run independent Tier 1 black-box scorer
-    score_cmd = [sys.executable, str(TIER1_DIR / "score.py"), str(out_root), "--candidate", "linger", "--rounds", str(args.rounds)]
-    if "codex" in arms:
+    candidate_arm = "linger" if "linger" in arms else arms[0]
+    score_cmd = [sys.executable, str(TIER1_DIR / "score.py"), str(out_root), "--candidate", candidate_arm, "--rounds", str(args.rounds)]
+    if len(arms) > 1 and "codex" in arms:
         score_cmd += ["--reference", "codex"]
     report_json = out_root / "tier1-score.json"
     report_json.write_text(_run_report_cmd(score_cmd), encoding="utf-8")
@@ -1033,19 +1095,20 @@ def run_tier2(args, host_bin: Path | None, cua_path: str):
                     flush=True,
                 )
 
+    candidate_arm = "linger" if "linger" in arms else arms[0]
     rep_cmd = [
         sys.executable,
         str(TIER2_DIR / "suite3os.py"),
         "report",
         str(out_root),
         "--candidate",
-        "linger",
+        candidate_arm,
         "--os",
         os_key,
         "--rounds",
         str(args.rounds),
     ]
-    if "codex" in arms:
+    if len(arms) > 1 and "codex" in arms:
         rep_cmd += ["--reference", "codex"]
     (out_root / "tier2-score.json").write_text(_run_report_cmd(rep_cmd, env=suite20_env), encoding="utf-8")
     md_out = _run_report_cmd(rep_cmd + ["--markdown"], env=suite20_env)
@@ -1153,17 +1216,18 @@ def run_tier3(args, host_bin: Path | None, cua_path: str):
                     flush=True,
                 )
 
+    candidate_arm = "linger" if "linger" in arms else arms[0]
     rep_cmd = [
         sys.executable,
         str(TIER3_DIR / "suite_hard.py"),
         "report",
         str(out_root),
         "--candidate",
-        "linger",
+        candidate_arm,
         "--rounds",
         str(args.rounds),
     ]
-    if "codex" in arms:
+    if len(arms) > 1 and "codex" in arms:
         rep_cmd += ["--reference", "codex"]
     (out_root / "tier3-score.json").write_text(_run_report_cmd(rep_cmd), encoding="utf-8")
     md_out = _run_report_cmd(rep_cmd + ["--markdown"])

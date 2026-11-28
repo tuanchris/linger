@@ -12,13 +12,13 @@
       },
       "win_host": {
         "type": "string",
-        "default": "ASUS@192.168.20.234",
-        "description": "SSH target for the unlocked Windows 11 test machine."
+        "default": "",
+        "description": "SSH target (user@host) for the unlocked Windows 11 test machine; pass via args or LINGER_BENCH_WIN_HOST."
       },
       "linux_host": {
         "type": "string",
-        "default": "junwen@192.168.10.117",
-        "description": "SSH target for the Linux X11/Xvfb test machine."
+        "default": "",
+        "description": "SSH target (user@host) for the Linux X11/Xvfb test machine; pass via args or LINGER_BENCH_LINUX_HOST."
       },
       "tier_scope": {
         "type": "string",
@@ -44,8 +44,8 @@
       },
       "suite20_dir": {
         "type": "string",
-        "default": "/Users/binjunwen/Documents/Codex/2026-11-27/WHI-987-web-grid/suite20",
-        "description": "Local path to frozen suite20 upstream assets for Tier 2 macOS."
+        "default": "",
+        "description": "Optional local path to frozen suite20 upstream assets for Tier 2 macOS; falls back to LINGER_BENCH_SUITE20_DIR."
       }
     }
   }

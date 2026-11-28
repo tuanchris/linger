@@ -7,7 +7,7 @@ if (version[0] < 26 || (version[0] === 26 && version[1] < 5)) {
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-const limits = JSON.parse(process.argv[1]);
+const limits = JSON.parse(process.argv[2] ?? process.argv[1]);
 const engineBase = pathToFileURL(limits.engineDirectory + path.sep);
 const { QuickJS, Intrinsics } = await import(
   new URL("dist/index.js", engineBase)
@@ -143,14 +143,16 @@ const bridgeBytecode = compiler.compile(`(() => {
     }
     return out;
   };
-  const parseWindowView = (cacheKey, text) => {
+  const parseWindowView = (cacheKey, result, text) => {
+    const sc = result && typeof result.structuredContent === 'object' && result.structuredContent ? result.structuredContent : null;
     const stamp = /^.*?\\bsnapshot_id=(s[0-9a-f]+)\\b/.exec(text);
-    const snapshotId = stamp ? stamp[1] : '';
-    const isNoChange = /\\bsince_status=no_change\\b|\\bno change since\\b/i.test(text);
-    const isDiff = /\\bsince_status=diff\\b/.test(text) || (/^since\\s+s[0-9a-f]+:/m.test(text) && !isNoChange);
-    const reindexed = /^reindexed:/m.test(text);
-    const sinceMatch = /^since\\s+(s[0-9a-f]+):/m.exec(text) || /\\bno change since\\s+(s[0-9a-f]+)\\b/i.exec(text) || /\\bsince=(s[0-9a-f]+)\\b/.exec(text);
-    const baselineId = sinceMatch ? sinceMatch[1] : '';
+    const snapshotId = (typeof sc?.snapshot_id === 'string' && sc.snapshot_id) || (stamp ? stamp[1] : '');
+    const sinceStatus = typeof sc?.since_status === 'string' ? sc.since_status : '';
+    const isNoChange = sinceStatus === 'no_change' || /\\bsince_status=no_change\\b/.test(text);
+    const isDiff = sinceStatus === 'diff' || /\\bsince_status=diff\\b/.test(text) || (/^since\\s+s[0-9a-f]+:/m.test(text) && !isNoChange);
+    const reindexed = sinceStatus === 'reindexed' || (typeof sc?.tree_diff === 'string' && /^reindexed:/m.test(sc.tree_diff)) || /^reindexed:/m.test(text);
+    const sinceMatch = /^since\\s+(s[0-9a-f]+):/m.exec(text) || /\\bsince=(s[0-9a-f]+)\\b/.exec(text);
+    const baselineId = (typeof sc?.since === 'string' && sc.since) || (sinceMatch ? sinceMatch[1] : '');
     const prev = windowRowCaches.get(cacheKey);
     const baselineMatches = Boolean(prev && prev.rows.size > 0 && baselineId && prev.snapshotId === baselineId);
     if ((isDiff || isNoChange) && !reindexed && !baselineMatches) {
@@ -435,13 +437,13 @@ const bridgeBytecode = compiler.compile(`(() => {
       const hydrateView = async (result, revision) => {
         const state = result.content?.find(part => part.type === 'text' && part.text.startsWith(prefix));
         if (!state) return view(result, revision, { snapshotId: '', rows: new Map(), baselineMismatch: false });
-        const parsed = parseWindowView(cacheKey, state.text);
+        const parsed = parseWindowView(cacheKey, result, state.text);
         if (parsed.baselineMismatch) {
           const fullPending = c.get_window_state({pid, window_id});
           const fullRevision = revisions.computer;
           const fullResult = await fullPending;
           const fullState = fullResult.content?.find(part => part.type === 'text' && part.text.startsWith(prefix));
-          const fullParsed = fullState ? parseWindowView(cacheKey, fullState.text) : { snapshotId: '', rows: new Map(), baselineMismatch: false };
+          const fullParsed = fullState ? parseWindowView(cacheKey, fullResult, fullState.text) : { snapshotId: '', rows: new Map(), baselineMismatch: false };
           return view(fullResult, fullRevision, fullParsed);
         }
         return view(result, revision, parsed);
@@ -492,21 +494,29 @@ const bridgeBytecode = compiler.compile(`(() => {
           }),
           paste: async text => {
             if (revision !== revisions.computer) throw new Error('Window observation expired; observe again');
+            const payload = String(text);
             let previous = null;
             try {
               const prior = await c.clipboard_read({});
-              if (typeof prior?.structuredContent?.text === 'string') previous = prior.structuredContent.text;
-              else if (Array.isArray(prior?.content)) previous = textOf(prior);
+              // Only preserve plain-text clipboards; never overwrite non-text (image/file) clipboards with "".
+              if (typeof prior?.structuredContent?.text === 'string' && prior.structuredContent.text.length > 0) {
+                previous = prior.structuredContent.text;
+              }
             } catch {
               previous = null;
             }
             let pastedResult;
             try {
-              await c.clipboard_write({text: String(text)});
+              await c.clipboard_write({text: payload});
               pastedResult = await c.hotkey({pid, window_id, keys: [pasteModifier, 'v']});
             } finally {
               if (previous !== null) {
-                try { await c.clipboard_write({text: previous}); } catch {}
+                try {
+                  const current = await c.clipboard_read({});
+                  if (current?.structuredContent?.text === payload) {
+                    await c.clipboard_write({text: previous});
+                  }
+                } catch {}
               }
             }
             return hydrateView(pastedResult, revisions.computer);

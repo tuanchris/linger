@@ -286,20 +286,25 @@ def start_trial(case, trial, seed, os_key=None, suite20_dir=None, stay=True):
     prompt_body, meta, runner_kind = setup_builtin_native(case, trial, seed)
     prompt = prompt_body + " " + RULE
     (trial / "prompt.txt").write_text(prompt, encoding="utf-8")
-    ready = {
-        "case": case,
-        "os": os_key,
-        "seed": seed,
-        "suite_version": VERSION,
-        "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
-        "meta": meta,
-        "ready": True,
-        "ready_ns": time.time_ns(),
-    }
-    write_json(trial / "ready.json", ready)
-    print(json.dumps(ready), flush=True)
+
+    def emit_ready(extra=None):
+        ready = {
+            "case": case,
+            "os": os_key,
+            "seed": seed,
+            "suite_version": VERSION,
+            "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+            "meta": meta,
+            "ready": True,
+            "ready_ns": time.time_ns(),
+        }
+        if isinstance(extra, dict):
+            ready.update(extra)
+        write_json(trial / "ready.json", ready)
+        print(json.dumps(ready), flush=True)
 
     if runner_kind is None or not stay:
+        emit_ready()
         return
 
     stop = threading.Event()
@@ -309,6 +314,7 @@ def start_trial(case, trial, seed, os_key=None, suite20_dir=None, stay=True):
     if runner_kind == "win-routing":
         ps_script = TIER1_DIR / "win_fixture.ps1"
         stop_flag = trial / ".fixture-stop"
+        ready_flag = trial / "fixture-ready.json"
         proc = subprocess.Popen(
             [
                 "powershell.exe",
@@ -328,6 +334,17 @@ def start_trial(case, trial, seed, os_key=None, suite20_dir=None, stay=True):
             ]
         )
         try:
+            deadline = time.monotonic() + 15.0
+            while not ready_flag.is_file():
+                if proc.poll() is not None:
+                    raise RuntimeError(f"win_fixture.ps1 exited before ready (rc={proc.returncode})")
+                if time.monotonic() > deadline:
+                    raise RuntimeError("win_fixture.ps1 did not become ready within 15s")
+                time.sleep(0.05)
+            extra = {}
+            with contextlib.suppress(OSError, ValueError):
+                extra = json.loads(ready_flag.read_text(encoding="utf-8"))
+            emit_ready({"pid": extra.get("pid"), "title": extra.get("title")})
             stop.wait()
         finally:
             with contextlib.suppress(OSError):
@@ -341,7 +358,7 @@ def start_trial(case, trial, seed, os_key=None, suite20_dir=None, stay=True):
     if runner_kind == "linux-gtk-routing":
         import gtk_fixture
 
-        gtk_fixture.run("long-desk", trial, stop, code_override=meta["expected_code"])
+        gtk_fixture.run("long-desk", trial, stop, code_override=meta["expected_code"], on_ready=emit_ready)
         return
 
     import gtk_desktop_tasks
@@ -354,6 +371,7 @@ def start_trial(case, trial, seed, os_key=None, suite20_dir=None, stay=True):
             f"Type exactly: {meta['accented']}",
             meta["accented"],
             stop,
+            on_ready=emit_ready,
         )
         return
 
@@ -366,6 +384,7 @@ def start_trial(case, trial, seed, os_key=None, suite20_dir=None, stay=True):
             meta["expected_code"],
             meta["target_file"],
             stop,
+            on_ready=emit_ready,
         )
 
 

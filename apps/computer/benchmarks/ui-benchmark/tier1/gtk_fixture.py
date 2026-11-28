@@ -9,7 +9,7 @@ import time
 from fixture import CASES, announce, dataset
 
 
-def run(task, out, stop, code_override=None):
+def run(task, out, stop, code_override=None, on_ready=None):
     gtk = ct.CDLL(ctypes.util.find_library("gtk-3") or "libgtk-3.so.0")
     gobj = ct.CDLL(ctypes.util.find_library("gobject-2.0") or "libgobject-2.0.so.0")
     glib = ct.CDLL(ctypes.util.find_library("glib-2.0") or "libglib-2.0.so.0")
@@ -91,6 +91,8 @@ def run(task, out, stop, code_override=None):
     fn(gtk, "gtk_widget_show_all", None, p)(window)
     log("shown", title=title)
     announce(out, dict(ready=True, pid=os.getpid(), title=title, app="Linger UI Benchmark"), task)
+    if on_ready is not None:
+        on_ready()
 
     main_iteration = fn(gtk, "gtk_main_iteration_do", i, i)
     while not stop.is_set():

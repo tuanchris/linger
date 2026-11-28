@@ -890,18 +890,23 @@ func TestWindowDiffCacheNumericIndexSetValueAndPaste(t *testing.T) {
 		case 2:
 			return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": "window_id=8 pid=42 snapshot_id=s02 since_status=diff\nsince s01: 0 added, 1 changed, 1 removed.\n~ [1] AXTextField \"Name\" val=\"hi\"\n- [4] AXButton \"Cancel\""}}})
 		case 3:
-			return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": "window_id=8 pid=42 snapshot_id=s03 since_status=no_change\nno change since s02."}}})
+			return json.Marshal(map[string]any{
+				"content":           []map[string]string{{"type": "text", "text": "window_id=8 pid=42 snapshot_id=s03 since_status=no_change"}},
+				"structuredContent": map[string]any{"snapshot_id": "s03", "since": "s02", "since_status": "no_change"},
+			})
 		case 4:
 			return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": "window_id=8 pid=42 snapshot_id=s04\n- [2] AXButton \"Save\"\n- [3] AXSlider \"Exposure\""}}})
 		case 5:
 			return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": "window_id=8 pid=42 snapshot_id=s05 since_status=diff\nreindexed: rows shifted\n+ [9] AXButton \"Done\""}}})
 		case 6:
-			return json.RawMessage(`{"content":[{"type":"text","text":"user-prior-clip"}]}`), nil
+			return json.RawMessage(`{"content":[{"type":"text","text":"user-prior-clip"}],"structuredContent":{"text":"user-prior-clip"}}`), nil
 		case 7:
 			return json.RawMessage(`{"content":[{"type":"text","text":"copied"}]}`), nil
 		case 8:
 			return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": "window_id=8 pid=42 snapshot_id=s06\n- [9] AXButton \"Done\""}}})
 		case 9:
+			return json.RawMessage(`{"content":[{"type":"text","text":"hello\nworld"}],"structuredContent":{"text":"hello\nworld"}}`), nil
+		case 10:
 			return json.RawMessage(`{"content":[{"type":"text","text":"restored"}]}`), nil
 		default:
 			return nil, errors.New("unexpected call")
@@ -924,7 +929,7 @@ return {removedErr, reindexedErr, done: v.text.includes("Done")};
 	if !strings.Contains(string(res.Value), `"done":true`) || !strings.Contains(string(res.Value), "No control matches") || !strings.Contains(string(res.Value), "No control with index [2]") {
 		t.Fatalf("unexpected result: %s", res.Value)
 	}
-	if len(calls) != 9 ||
+	if len(calls) != 10 ||
 		!strings.Contains(calls[1], `"element_token":"s01:1"`) ||
 		!strings.Contains(calls[2], `"element_token":"s02:2"`) ||
 		!strings.Contains(calls[3], `set_value:`) || !strings.Contains(calls[3], `"element_token":"s03:3"`) || !strings.Contains(calls[3], `"value":1.5`) ||
@@ -932,8 +937,36 @@ return {removedErr, reindexedErr, done: v.text.includes("Done")};
 		calls[5] != `clipboard_read:{}` ||
 		calls[6] != `clipboard_write:{"text":"hello\nworld"}` ||
 		!strings.Contains(calls[7], `hotkey:`) ||
-		calls[8] != `clipboard_write:{"text":"user-prior-clip"}` {
+		calls[8] != `clipboard_read:{}` ||
+		calls[9] != `clipboard_write:{"text":"user-prior-clip"}` {
 		t.Fatalf("unexpected calls:\n%s", strings.Join(calls, "\n"))
+	}
+}
+
+func TestStartFailureDoesNotPoisonRuntime(t *testing.T) {
+	engineDir, err := filepath.Abs("../../../node_modules/quickjs-wasi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := New(t.Context(), Options{
+		QuickJSDirectory: engineDir,
+		NodePath:         filepath.Join(t.TempDir(), "missing-node-binary"),
+		Dispatch: func(context.Context, Call) (json.RawMessage, error) {
+			return nil, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_, execErr := r.Exec(t.Context(), t.Context(), `return 1;`)
+	if execErr == nil {
+		t.Fatal("expected Exec error for missing Node binary")
+	}
+	if errors.Is(execErr, ErrCleanupUnconfirmed) {
+		t.Fatalf("cmd.Start failure must not report ErrCleanupUnconfirmed: %v", execErr)
+	}
+	if closeErr := r.Close(t.Context()); closeErr != nil {
+		t.Fatalf("Close after cmd.Start failure must succeed cleanly: %v", closeErr)
 	}
 }
 

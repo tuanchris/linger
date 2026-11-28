@@ -2439,7 +2439,7 @@ func TestLocalToolCuaCodexOptimizations(t *testing.T) {
 					case 1:
 						reply = map[string]any{"content": []map[string]string{{"type": "text", "text": "window_id=7 pid=42 snapshot_id=s02 since_status=diff\n~ [1] Button \"OK\""}}, "structuredContent": map[string]any{"snapshot_id": "s02", "pid": 42, "window_id": 7, "since": "s01", "since_status": "diff", "tree_diff": "~ [1] Button \"OK\""}}
 					case 2:
-						reply = map[string]any{"content": []map[string]string{{"type": "text", "text": "window_id=7 pid=42 snapshot_id=s03 since_status=diff\nreindexed: shifted"}}}
+						reply = map[string]any{"content": []map[string]string{{"type": "text", "text": "window_id=7 pid=42 snapshot_id=s03 since_status=diff\nreindexed: shifted"}}, "structuredContent": map[string]any{"snapshot_id": "s03", "pid": 42, "window_id": 7, "since": "s02", "since_status": "diff", "tree_diff": "reindexed: shifted"}}
 					default:
 						reply = map[string]any{"content": []map[string]string{{"type": "text", "text": "window_id=7 pid=42 snapshot_id=s04\n- [1] Button \"OK\""}}}
 					}
@@ -2474,7 +2474,7 @@ func TestLocalToolCuaCodexOptimizations(t *testing.T) {
 
 		// Without a list_windows baseline, get_window_state never seeds winKnown and probing stays off.
 		c.recordWindowsKnown("get_window_state", map[string]any{"pid": 42.0, "window_id": 7.0}, json.RawMessage(`{"content":[]}`))
-		if c.shouldProbeOwnedWindows("windows", "click", 42.0, true, false, nil) {
+		if c.shouldProbeOwnedWindows("windows", "click", 42.0, true, false, false) {
 			t.Fatal("shouldProbeOwnedWindows should require a list_windows baseline")
 		}
 		if notes := c.detectNewOwnedWindows(t.Context(), "windows", 42.0, 7.0, "s"); len(notes) != 0 {
@@ -2483,17 +2483,15 @@ func TestLocalToolCuaCodexOptimizations(t *testing.T) {
 
 		// Seeding from list_windows enables probing only on click/key/hotkey with unchanged/reindexed/unavailable readback.
 		c.recordWindowsKnown("list_windows", map[string]any{"pid": 42.0}, json.RawMessage(`{"structuredContent":{"windows":[{"window_id":7,"pid":42,"title":"Notepad","is_on_screen":true}]}}`))
-		changedRead := []json.RawMessage{json.RawMessage(`{"type":"text","text":"window_id=7 pid=42 snapshot_id=s02 since_status=diff\n~ [1] Button \"OK\""}`)}
-		unchangedRead := []json.RawMessage{json.RawMessage(`{"type":"text","text":"window_id=7 pid=42 snapshot_id=s02 since_status=no_change\nno change since s01."}`)}
-		if c.shouldProbeOwnedWindows("windows", "click", 42.0, false, false, changedRead) {
+		if c.shouldProbeOwnedWindows("windows", "click", 42.0, false, false, false) {
 			t.Fatal("should not probe on normal changed readback")
 		}
-		if c.shouldProbeOwnedWindows("windows", "type_text", 42.0, false, false, unchangedRead) {
+		if c.shouldProbeOwnedWindows("windows", "type_text", 42.0, false, false, true) {
 			t.Fatal("should not probe on type_text")
 		}
-		if !c.shouldProbeOwnedWindows("windows", "hotkey", 42.0, false, false, unchangedRead) ||
-			!c.shouldProbeOwnedWindows("windows", "click", 42.0, false, true, changedRead) ||
-			!c.shouldProbeOwnedWindows("windows", "press_key", 42.0, true, false, nil) {
+		if !c.shouldProbeOwnedWindows("windows", "hotkey", 42.0, false, false, true) ||
+			!c.shouldProbeOwnedWindows("windows", "click", 42.0, false, true, false) ||
+			!c.shouldProbeOwnedWindows("windows", "press_key", 42.0, true, false, false) {
 			t.Fatal("expected probe on unchanged, reindexed, or unavailable readback")
 		}
 
