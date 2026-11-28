@@ -57,6 +57,12 @@ export const customModelsMessages = defineMessages("customModels", {
     "{hub} is limiting searches right now. Try again in a minute.",
   searchWarningUnavailable:
     "Couldn't search {hub} right now. Showing results from the other hub.",
+  searchWarningUnavailableOnly:
+    "Couldn't search {hub} right now. Try again, or search all hubs.",
+  searchWarningSchemaDrift:
+    "{hub} changed its search in a way this version of Linger can't read. Showing results from the other hub.",
+  searchWarningSchemaDriftOnly:
+    "{hub} changed its search in a way this version of Linger can't read. Pasting a {hub} repository link still works.",
   noSearchResultsEmptyTitle: "No community repositories returned",
   noSearchResultsBody:
     'Try searching "Qwen", "DeepSeek", or paste a direct Hugging Face / ModelScope repository URL.',
@@ -130,6 +136,8 @@ export const customModelsMessages = defineMessages("customModels", {
   alreadyInstalledBadge: "Installed",
   shardsMerged: "{count} shards merged",
   downloadSizeLabel: "{size} download",
+  engineDownloadingNote:
+    "Downloading the local engine first (first install only): <size>{done} / {total}</size>",
   engineIncludedNote:
     "Includes the local engine (first install only): <size>{size}</size>",
   bitsPerWeight: "{bits} bits/weight",

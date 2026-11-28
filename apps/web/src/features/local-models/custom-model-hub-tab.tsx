@@ -692,6 +692,7 @@ export function CustomModelHubTab({
                   onSelectRepo={handleSelectRepo}
                   query={searchQuery}
                   results={search.data?.results ?? []}
+                  searchedHub={search.data?.hub}
                   selectedRepoKey={selectedRepoKey}
                   warnings={search.data?.warnings}
                 />

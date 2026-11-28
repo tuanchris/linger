@@ -2076,6 +2076,10 @@ export interface LocalModelDownloadProgress {
    * Engine bytes counted inside total_bytes while a first custom download also fetches the local engine. Sent only when runner.welcome service_features names local_models_custom.
    */
   engine_total_bytes?: number;
+  /**
+   * Engine bytes counted inside done_bytes; at most engine_total_bytes and sent only with it.
+   */
+  engine_done_bytes?: number;
 }
 /**
  * Present only while loaded.

@@ -1227,7 +1227,12 @@ func applyProgress(snapshot *wire.LocalModelsSnapshot, event libraryEvent) bool 
 			}
 			if event.EngineTotal != nil {
 				engine := bytesValue(*event.EngineTotal)
-				progress.EngineTotalBytes = engineTotalWithin(&engine, progress.TotalBytes)
+				progress.EngineTotalBytes = &engine
+				if event.EngineDone != nil {
+					done := bytesValue(*event.EngineDone)
+					progress.EngineDoneBytes = &done
+				}
+				normalizeEngineBytes(progress)
 			}
 			model.State, model.Download, model.Endpoint, model.ConcurrencyProbing, model.Error, model.Note = "downloading", progress, nil, nil, nil, nil
 		case "load", "warm":

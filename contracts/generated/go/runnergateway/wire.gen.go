@@ -1406,6 +1406,7 @@ type LocalModelDownloadProgress struct {
 	ShardIndex       *uint64 `json:"shard_index,omitempty"`
 	ShardCount       *uint64 `json:"shard_count,omitempty"`
 	EngineTotalBytes *uint64 `json:"engine_total_bytes,omitempty"`
+	EngineDoneBytes  *uint64 `json:"engine_done_bytes,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a LocalModelDownloadProgress.

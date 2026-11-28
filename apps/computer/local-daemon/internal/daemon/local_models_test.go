@@ -729,7 +729,7 @@ func TestPublishLocalModelsGatesCustomFeature(t *testing.T) {
 				Engine:   "mlx",
 				Origin:   "custom",
 				Custom:   &wire.LocalModelCustomInfo{Hub: "huggingface", RepoID: "bartowski/Qwen", Format: "gguf", VariantID: "Q4_K_M", ShardCount: 3, StandbyOnRestart: true},
-				Download: &wire.LocalModelDownloadProgress{Step: "download", DoneBytes: 10, TotalBytes: 100, ShardIndex: &shardIdx, ShardCount: &shardCnt, EngineTotalBytes: &engineTotal},
+				Download: &wire.LocalModelDownloadProgress{Step: "download", DoneBytes: 10, TotalBytes: 100, ShardIndex: &shardIdx, ShardCount: &shardCnt, EngineTotalBytes: &engineTotal, EngineDoneBytes: &engineTotal},
 				Verification: &wire.LocalModelVerification{
 					Status: "verified", ContextTokens: &ctxTokens,
 				},
@@ -752,7 +752,7 @@ func TestPublishLocalModelsGatesCustomFeature(t *testing.T) {
 	}
 	oldModel := oldFrame.LocalModels.Models[0]
 	if oldModel.Origin != "" || oldModel.Custom != nil || oldModel.Verification != nil || oldModel.Engine != "" ||
-		oldModel.Download.ShardIndex != nil || oldModel.Download.ShardCount != nil || oldModel.Download.EngineTotalBytes != nil ||
+		oldModel.Download.ShardIndex != nil || oldModel.Download.ShardCount != nil || oldModel.Download.EngineTotalBytes != nil || oldModel.Download.EngineDoneBytes != nil ||
 		oldModel.Error.Code != "UNKNOWN_ERROR" {
 		t.Fatalf("legacy service received custom fields: %+v", oldModel)
 	}

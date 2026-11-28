@@ -453,6 +453,7 @@ export function SearchResultsList({
   onSelectRepo,
   query,
   results,
+  searchedHub = "all",
   selectedRepoKey,
   warnings = [],
 }: {
@@ -461,12 +462,15 @@ export function SearchResultsList({
   onSelectRepo: (item: CustomModelSearchResultItem) => void;
   query: string;
   results: readonly CustomModelSearchResultItem[];
+  searchedHub?: CustomModelSearchHub;
   selectedRepoKey?: string;
   warnings?: readonly CustomModelSearchWarning[];
 }) {
   const t = useT();
   // One line per hub; a mirror fallback still returned results, so it is not
-  // worth a notice. Unknown codes from a newer tool read as unavailable.
+  // worth a notice. Unknown codes from a newer tool read as unavailable. When
+  // only one hub was searched there are no other results to point to.
+  const searchedBoth = searchedHub === "all";
   const warningLines = [
     ...new Map(
       warnings
@@ -483,7 +487,19 @@ export function SearchResultsList({
       text:
         warning.code === "RATE_LIMITED"
           ? t(cm.searchWarningRateLimited, { hub })
-          : t(cm.searchWarningUnavailable, { hub }),
+          : warning.code === "HUB_SCHEMA_DRIFT"
+            ? t(
+                searchedBoth
+                  ? cm.searchWarningSchemaDrift
+                  : cm.searchWarningSchemaDriftOnly,
+                { hub },
+              )
+            : t(
+                searchedBoth
+                  ? cm.searchWarningUnavailable
+                  : cm.searchWarningUnavailableOnly,
+                { hub },
+              ),
     };
   });
 
@@ -1322,6 +1338,14 @@ export function ActiveDownloadCard({
   const shardCount = progress?.shard_count ?? model.custom?.shard_count ?? 1;
   const shardIndex = progress?.shard_index ?? 1;
   const engineBytes = downloadEngineBytes(model);
+  // Older tools send no engine_done_bytes; the plain note covers them. In
+  // the verify step done counts checked bytes, so it is not engine progress.
+  const engineDone = progress?.engine_done_bytes;
+  const engineDownloading =
+    progress?.step === "download" &&
+    engineBytes !== undefined &&
+    engineDone !== undefined &&
+    engineDone < engineBytes;
   const speed =
     progress?.bytes_per_second && progress.bytes_per_second > 0
       ? `${formatBytes(progress.bytes_per_second)}/s`
@@ -1370,11 +1394,22 @@ export function ActiveDownloadCard({
       </div>
       {engineBytes ? (
         <p className="mt-1.5 text-[11px] text-muted-foreground tabular-nums">
-          <RichMessage
-            message={cm.engineIncludedNote}
-            tags={{ size: keepTogether }}
-            values={{ size: formatGigabytes(engineBytes, t) }}
-          />
+          {engineDownloading ? (
+            <RichMessage
+              message={cm.engineDownloadingNote}
+              tags={{ size: keepTogether }}
+              values={{
+                done: formatGigabytes(engineDone, t),
+                total: formatGigabytes(engineBytes, t),
+              }}
+            />
+          ) : (
+            <RichMessage
+              message={cm.engineIncludedNote}
+              tags={{ size: keepTogether }}
+              values={{ size: formatGigabytes(engineBytes, t) }}
+            />
+          )}
         </p>
       ) : null}
       <div className="mt-1.5 flex items-center justify-between text-[11px] text-muted-foreground">

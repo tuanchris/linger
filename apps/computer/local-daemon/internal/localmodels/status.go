@@ -381,7 +381,7 @@ func sanitizeModel(model *wire.LocalModel) {
 		if model.Download.ShardCount != nil && *model.Download.ShardCount == 0 {
 			model.Download.ShardCount = nil
 		}
-		model.Download.EngineTotalBytes = engineTotalWithin(model.Download.EngineTotalBytes, model.Download.TotalBytes)
+		normalizeEngineBytes(model.Download)
 	}
 	model.Origin = strings.TrimSpace(model.Origin)
 	if model.Origin != "" && !slices.Contains(origins, model.Origin) {
@@ -600,14 +600,20 @@ func checkModel(model wire.LocalModel) error {
 	return nil
 }
 
-// engineTotalWithin keeps a download's engine byte count only when it is
-// positive, capped to the total it is part of.
-func engineTotalWithin(engine *uint64, total uint64) *uint64 {
-	if engine == nil || *engine == 0 {
-		return nil
+// normalizeEngineBytes keeps a download's engine counters only while the
+// engine is part of it: the engine total is positive and within the total,
+// and the engine done count is within the engine total and never alone.
+func normalizeEngineBytes(progress *wire.LocalModelDownloadProgress) {
+	if progress.EngineTotalBytes == nil || *progress.EngineTotalBytes == 0 {
+		progress.EngineTotalBytes, progress.EngineDoneBytes = nil, nil
+		return
 	}
-	capped := min(*engine, total)
-	return &capped
+	total := min(*progress.EngineTotalBytes, progress.TotalBytes)
+	progress.EngineTotalBytes = &total
+	if progress.EngineDoneBytes != nil {
+		done := min(*progress.EngineDoneBytes, total)
+		progress.EngineDoneBytes = &done
+	}
 }
 
 // libraryEvent is one localmodels.library-event/v1 line, or the one document
@@ -624,6 +630,7 @@ type libraryEvent struct {
 	ShardIndex     *float64        `json:"shard_index"`
 	ShardCount     *float64        `json:"shard_count"`
 	EngineTotal    *float64        `json:"engine_total"`
+	EngineDone     *float64        `json:"engine_done"`
 	ContextTokens  *float64        `json:"context_tokens"`
 	OK             bool            `json:"ok"`
 	Code           string          `json:"code"`

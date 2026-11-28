@@ -622,6 +622,7 @@ func stripLocalModelsCustom(snapshot wire.LocalModelsSnapshot) wire.LocalModelsS
 			dlCopy.ShardIndex = nil
 			dlCopy.ShardCount = nil
 			dlCopy.EngineTotalBytes = nil
+			dlCopy.EngineDoneBytes = nil
 			model.Download = &dlCopy
 		}
 		if model.Error != nil && isCustomLocalModelErrorCode(model.Error.Code) {

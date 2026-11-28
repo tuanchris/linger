@@ -2765,6 +2765,11 @@ export interface components {
        * @description Bytes of the local engine counted inside total_bytes, present while a first custom download also fetches the engine.
        */
       engine_total_bytes?: number;
+      /**
+       * Format: int64
+       * @description Engine bytes counted inside done_bytes; at most engine_total_bytes and present only with it.
+       */
+      engine_done_bytes?: number;
     };
     LocalModelEndpoint: {
       base_url: string;

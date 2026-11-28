@@ -115,7 +115,7 @@ Progress and outcomes travel back only as snapshots:
    (`FIRST_LOCAL_MODELS_CONCURRENCY_PROBE_COMPUTER_VERSION`, `0.64.0`);
    otherwise the Daemon strips it for older Agent Services.
    Custom hub models (`origin`, `custom`, `verification`, `download.shard_index`,
-   `download.shard_count`, `download.engine_total_bytes`, `engine: "mlx"`,
+   `download.shard_count`, `download.engine_total_bytes`, `download.engine_done_bytes`, `engine: "mlx"`,
    `host.supported_formats`, extended
    hub/verification error codes, `execute` `local_models_custom` `search`/`probe`,
    and `local_models` `custom_download`/`smoke_test`/`load` `force`+`context_tokens`)

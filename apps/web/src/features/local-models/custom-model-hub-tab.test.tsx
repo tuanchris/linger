@@ -644,6 +644,116 @@ describe("Custom Model Hub Tab (Variant C)", () => {
     ).toBeInTheDocument();
   });
 
+  it("explains a hub whose search changed, for one hub and for all hubs", async () => {
+    let hub: "all" | "modelscope" = "all";
+    renderCustomPage({
+      initialPath: `/t/${tenantId}/settings/models?computer=computer-mac&tab=custom`,
+      onSearch: () =>
+        Response.json({
+          ...searchFixture(),
+          hub,
+          results: hub === "all" ? searchFixture().results : [],
+          warnings: [
+            {
+              code: "HUB_SCHEMA_DRIFT",
+              detail: "ModelScope HTTP 400: Bad Request",
+              hub: "modelscope",
+            },
+          ],
+        }),
+    });
+    expect(
+      await screen.findByText(
+        "ModelScope changed its search in a way this version of Linger can't read. Showing results from the other hub.",
+      ),
+    ).toBeVisible();
+
+    // Searching ModelScope alone leaves no other results to point to.
+    hub = "modelscope";
+    fireEvent.click(
+      within(
+        screen.getByRole("radiogroup", { name: "Model hub source" }),
+      ).getByRole("radio", { name: "ModelScope" }),
+    );
+    expect(
+      await screen.findByText(
+        "ModelScope changed its search in a way this version of Linger can't read. Pasting a ModelScope repository link still works.",
+      ),
+    ).toBeVisible();
+    expect(screen.queryByText(/HTTP 400/)).toBeNull();
+  });
+
+  it("shows the engine's own progress while the first download fetches it", async () => {
+    const downloading = modelView(
+      localModel({
+        custom: {
+          format: "gguf",
+          hub: "huggingface",
+          repo_id: "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
+          shard_count: 1,
+          standby_on_restart: true,
+          variant_id: "q4_k_m",
+        },
+        download: {
+          done_bytes: gb(0.4),
+          engine_done_bytes: gb(0.4),
+          engine_total_bytes: gb(1),
+          step: "download",
+          total_bytes: gb(1.5),
+        },
+        download_bytes: gb(0.5),
+        id: "custom.hf.qwen--qwen2.5-0.5b-instruct-gguf:q4_k_m",
+        name: "Qwen2.5-0.5B-Instruct-GGUF",
+        origin: "custom",
+        quant: "q4_k_m",
+        state: "downloading",
+      }),
+    );
+    renderCustomPage({
+      initialPath: `/t/${tenantId}/settings/models?computer=computer-mac&tab=custom`,
+      view: macView({ models: [...macView().models, downloading] }),
+    });
+    expect(
+      await screen.findByText(/Downloading the local engine first/),
+    ).toHaveTextContent(
+      "Downloading the local engine first (first install only): 0.4 GB / 1 GB",
+    );
+  });
+
+  it("does not call checksum verification engine download progress", async () => {
+    const verifying = modelView(
+      localModel({
+        custom: {
+          format: "gguf",
+          hub: "huggingface",
+          repo_id: "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
+          shard_count: 1,
+          standby_on_restart: true,
+          variant_id: "q4_k_m",
+        },
+        download: {
+          done_bytes: 0,
+          engine_done_bytes: 0,
+          engine_total_bytes: gb(1),
+          step: "verify",
+          total_bytes: gb(1.5),
+        },
+        download_bytes: gb(0.5),
+        id: "custom.hf.qwen--qwen2.5-0.5b-instruct-gguf:q4_k_m",
+        name: "Qwen2.5-0.5B-Instruct-GGUF",
+        origin: "custom",
+        quant: "q4_k_m",
+        state: "downloading",
+      }),
+    );
+    renderCustomPage({
+      initialPath: `/t/${tenantId}/settings/models?computer=computer-mac&tab=custom`,
+      view: macView({ models: [...macView().models, verifying] }),
+    });
+    expect(await screen.findByText(/Includes the local engine/)).toBeVisible();
+    expect(screen.queryByText(/Downloading the local engine first/)).toBeNull();
+  });
+
   it("brings the inspector into view when a probe returns", async () => {
     const scrolled: Element[] = [];
     const scrollIntoView = vi

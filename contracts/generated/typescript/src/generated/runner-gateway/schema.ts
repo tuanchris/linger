@@ -2767,6 +2767,11 @@ export const runnerGatewayEnvelopeSchema = {
             "Engine bytes counted inside total_bytes while a first custom download also fetches the local engine. Sent only when runner.welcome service_features names local_models_custom.",
           $ref: "#/$defs/NonNegativeInteger",
         },
+        engine_done_bytes: {
+          description:
+            "Engine bytes counted inside done_bytes; at most engine_total_bytes and sent only with it.",
+          $ref: "#/$defs/NonNegativeInteger",
+        },
       },
     },
     LocalModelEndpoint: {

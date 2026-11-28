@@ -181,15 +181,18 @@ func TestApplyProgressShardAndSmokeTest(t *testing.T) {
 		t.Fatalf("unexpected shard download progress: %+v", snap.Models[0].Download)
 	}
 	// Engine bytes ride inside total and are capped to it.
-	engine := 1500.0
+	engine, engineDone := 1500.0, 1200.0
 	if !applyProgress(&snap, libraryEvent{
 		Event: "progress", Model: json.RawMessage(`"` + id + `"`),
-		Phase: "download", Done: 600, Total: 1000, EngineTotal: &engine,
+		Phase: "download", Done: 600, Total: 1000, EngineTotal: &engine, EngineDone: &engineDone,
 	}) {
 		t.Fatal("expected engine download progress to apply")
 	}
 	if got := snap.Models[0].Download.EngineTotalBytes; got == nil || *got != 1000 {
 		t.Fatalf("engine_total_bytes = %v, want 1000 (capped to total)", got)
+	}
+	if got := snap.Models[0].Download.EngineDoneBytes; got == nil || *got != 1000 {
+		t.Fatalf("engine_done_bytes = %v, want 1000 (capped to the engine total)", got)
 	}
 	zero := 0.0
 	applyProgress(&snap, libraryEvent{
@@ -323,4 +326,65 @@ func TestSanitizeCustomProbeAccessReason(t *testing.T) {
 			t.Fatalf("%s/%s: access_reason = %q, want %q", tc.outcome, tc.reason, got.AccessReason, tc.want)
 		}
 	}
+}
+
+func TestMapStatusKeepsEngineBytesOfADownloadRow(t *testing.T) {
+	fixture, err := os.ReadFile("testdata/library-status-dev38.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name                string
+		engine              map[string]any
+		wantTotal, wantDone *uint64
+	}{
+		{"engine in progress", map[string]any{"engine_total_bytes": 1000, "engine_done_bytes": 400}, ptrUint(1000), ptrUint(400)},
+		{"engine larger than total", map[string]any{"engine_total_bytes": 9000, "engine_done_bytes": 9000}, ptrUint(1500), ptrUint(1500)},
+		{"no engine", map[string]any{"engine_total_bytes": 0, "engine_done_bytes": 0}, nil, nil},
+		{"done without total", map[string]any{"engine_done_bytes": 400}, nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var doc map[string]any
+			if err := json.Unmarshal(fixture, &doc); err != nil {
+				t.Fatal(err)
+			}
+			row := doc["models"].([]any)[0].(map[string]any)
+			download := map[string]any{"step": "download", "done_bytes": 600, "total_bytes": 1500}
+			for key, value := range tc.engine {
+				download[key] = value
+			}
+			row["state"], row["download"] = "downloading", download
+			encoded, err := json.Marshal(doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			snapshot, err := mapStatus(encoded, time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := snapshot.Models[0].Download
+			if got == nil {
+				t.Fatalf("download dropped from %+v", snapshot.Models[0])
+			}
+			if !equalUint(got.EngineTotalBytes, tc.wantTotal) || !equalUint(got.EngineDoneBytes, tc.wantDone) {
+				t.Fatalf("engine bytes done/total = %v/%v, want %v/%v", deref(got.EngineDoneBytes), deref(got.EngineTotalBytes), deref(tc.wantDone), deref(tc.wantTotal))
+			}
+		})
+	}
+}
+
+func ptrUint(value uint64) *uint64 { return &value }
+
+func deref(value *uint64) any {
+	if value == nil {
+		return nil
+	}
+	return *value
+}
+
+func equalUint(got, want *uint64) bool {
+	if got == nil || want == nil {
+		return got == want
+	}
+	return *got == *want
 }

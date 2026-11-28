@@ -572,6 +572,13 @@ components:
           type: integer
           format: int64
           minimum: 0
+        engine_done_bytes:
+          description: >-
+            Engine bytes counted inside done_bytes; at most
+            engine_total_bytes and present only with it.
+          type: integer
+          format: int64
+          minimum: 0
     LocalModelEndpoint:
       type: object
       additionalProperties: false
