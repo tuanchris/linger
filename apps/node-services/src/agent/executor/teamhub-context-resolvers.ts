@@ -14,6 +14,15 @@ import { isRecord } from "@linger/service-kit";
 import { createHash } from "node:crypto";
 import type { ExecutionContextRef } from "./context-ref.js";
 
+/** One custom MCP server granted to the Agent, without credentials. */
+export interface CustomMcpServerResource {
+  readonly mcpId: string;
+  readonly name: string;
+  readonly url: string;
+  readonly toolNames: readonly string[];
+  readonly revision: number;
+}
+
 /** Current Agent configuration, with no Context resource authorization session. */
 export interface AgentEffectiveResources {
   /** Covers the Skills and connectedApps. */
@@ -25,6 +34,8 @@ export interface AgentEffectiveResources {
   readonly connectedAppKeys: readonly string[];
   /** Sorted keys of every catalog app the Human can connect. */
   readonly connectableAppKeys: readonly string[];
+  /** Custom MCP servers granted to the Agent; covered by effectiveSha256. */
+  readonly customMcpServers?: readonly CustomMcpServerResource[];
 }
 
 export interface AgentResourcesResolver {
@@ -102,7 +113,47 @@ export const parseAgentEffectiveResources = (
     connectedApps: value.connected_apps,
     connectedAppKeys: Object.freeze([...value.connected_app_keys]),
     connectableAppKeys: Object.freeze([...value.connectable_app_keys]),
+    customMcpServers: parseCustomMcpServers(value.custom_mcp_servers),
   });
+};
+
+const CUSTOM_MCP_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/u;
+
+// An older TeamHub omits the field, which means none.
+const parseCustomMcpServers = (
+  value: unknown,
+): readonly CustomMcpServerResource[] => {
+  if (value === undefined) return Object.freeze([]);
+  if (!Array.isArray(value) || value.length > 20) {
+    throw new TypeError("Invalid Agent custom MCP servers");
+  }
+  return Object.freeze(
+    value.map((server: unknown) => {
+      if (
+        !isRecord(server) ||
+        typeof server.mcp_id !== "string" ||
+        !IDENTIFIER_PATTERN.test(server.mcp_id) ||
+        typeof server.name !== "string" ||
+        !CUSTOM_MCP_NAME_PATTERN.test(server.name) ||
+        typeof server.url !== "string" ||
+        !/^https?:\/\//u.test(server.url) ||
+        !Array.isArray(server.tool_names) ||
+        !server.tool_names.every((name: unknown) => typeof name === "string") ||
+        typeof server.revision !== "number" ||
+        !Number.isSafeInteger(server.revision) ||
+        server.revision < 1
+      ) {
+        throw new TypeError("Invalid Agent custom MCP server");
+      }
+      return Object.freeze({
+        mcpId: server.mcp_id,
+        name: server.name,
+        url: server.url,
+        toolNames: Object.freeze([...server.tool_names]),
+        revision: server.revision,
+      });
+    }),
+  );
 };
 
 const IDENTIFIER_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/u;

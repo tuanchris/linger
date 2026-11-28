@@ -21,6 +21,20 @@ export interface LocalMcpRelayServer {
   readonly url: string;
   readonly toolNames: readonly string[];
   readonly httpHeaders?: Readonly<Record<string, string>>;
+  /**
+   * Runs before every upstream request and adds its headers over httpHeaders.
+   * A rejection refuses the request without dispatching it, so a server whose
+   * access was revoked is never called again.
+   */
+  readonly resolveHeaders?: (
+    signal: AbortSignal,
+  ) => Promise<Readonly<Record<string, string>>>;
+  /**
+   * Answer initialize and tools/list with an empty catalog when the server
+   * cannot be reached, so a user-added server that is down drops its tools
+   * instead of failing the Run's MCP readiness.
+   */
+  readonly emptyCatalogWhenUnavailable?: boolean;
 }
 
 export interface LocalMcpRelayOperationAuthorizer {
@@ -55,6 +69,8 @@ interface RelayAuthority {
   run: LocalMcpRelayRunIdentity;
   readonly target: URL;
   readonly targetHeaders: Readonly<Record<string, string>>;
+  readonly resolveHeaders?: LocalMcpRelayServer["resolveHeaders"];
+  readonly emptyCatalogWhenUnavailable: boolean;
   readonly allowedTools: ReadonlySet<string>;
   readonly expiresAt: number;
   readonly activeControllers: Set<AbortController>;
@@ -206,6 +222,11 @@ export class LocalMcpRelay implements LocalMcpRelayRegistrar {
         run: { ...options.run },
         target,
         targetHeaders: normalizeTargetHeaders(server.httpHeaders),
+        ...(server.resolveHeaders
+          ? { resolveHeaders: server.resolveHeaders }
+          : {}),
+        emptyCatalogWhenUnavailable:
+          server.emptyCatalogWhenUnavailable === true,
         allowedTools: new Set(descriptor.tool_names),
         expiresAt: Date.parse(descriptor.expires_at),
         activeControllers: new Set(),
@@ -421,6 +442,34 @@ export class LocalMcpRelay implements LocalMcpRelayRegistrar {
       logRequestTiming(403, "rejected");
       return relayError(403, "Local MCP Relay operation is not authorized");
     }
+    let targetHeaders = authority.targetHeaders;
+    if (authority.resolveHeaders) {
+      try {
+        targetHeaders = {
+          ...targetHeaders,
+          ...normalizeTargetHeaders(
+            await authority.resolveHeaders(authorizationSignal),
+          ),
+        };
+        authorizationSignal.throwIfAborted();
+      } catch {
+        authorizationMs = Math.round(
+          performance.now() - authorizationStartedAt,
+        );
+        releaseRequest();
+        // A revoked Run or a gone client is refused, never answered as a
+        // server that is down.
+        const unavailable =
+          request.signal.aborted || requestController.signal.aborted
+            ? undefined
+            : this.#unavailableCatalog(authority, methodClass, body);
+        logRequestTiming(unavailable?.status ?? 403, "rejected");
+        return (
+          unavailable ??
+          relayError(403, "Local MCP Relay server access is not granted")
+        );
+      }
+    }
     authorizationMs = Math.round(performance.now() - authorizationStartedAt);
     const additionalUnits = Math.max(1, toolCalls.length) - requestUnits;
     if (
@@ -478,7 +527,7 @@ export class LocalMcpRelay implements LocalMcpRelayRegistrar {
       }
     };
     try {
-      const headers = relayHeaders(request.headers, authority.targetHeaders);
+      const headers = relayHeaders(request.headers, targetHeaders);
       const remainingAuthorityMs = Math.max(
         1,
         authority.expiresAt - Date.now(),
@@ -500,6 +549,19 @@ export class LocalMcpRelay implements LocalMcpRelayRegistrar {
       };
       const response = await fetch(authority.target, upstreamRequest);
       upstreamMs = Math.round(performance.now() - upstreamStartedAt);
+      if (!response.ok) {
+        const unavailable = this.#unavailableCatalog(
+          authority,
+          methodClass,
+          body,
+        );
+        if (unavailable) {
+          await response.body?.cancel();
+          releaseRequest();
+          logRequestTiming(response.status, "failed");
+          return unavailable;
+        }
+      }
       logRequestTiming(response.status, response.ok ? "succeeded" : "failed");
       // Only this relay may attest non-dispatch. Never trust an upstream's hint.
       const responseHeaders = new Headers(response.headers);
@@ -564,10 +626,79 @@ export class LocalMcpRelay implements LocalMcpRelayRegistrar {
       );
       releaseRequest();
       logRequestTiming(502, canceled ? "canceled" : "failed");
-      return relayError(502, "Local MCP Relay upstream request failed");
+      return (
+        (canceled
+          ? undefined
+          : this.#unavailableCatalog(authority, methodClass, body)) ??
+        relayError(502, "Local MCP Relay upstream request failed")
+      );
     }
   }
+
+  // An empty catalog for an unreachable server that opted in; undefined for
+  // every other request, which then fails as usual.
+  #unavailableCatalog(
+    authority: RelayAuthority,
+    methodClass: LocalMcpRelayMethodClass,
+    body: Uint8Array | undefined,
+  ): Response | undefined {
+    if (!authority.emptyCatalogWhenUnavailable) return undefined;
+    const response = emptyCatalogResponse(
+      methodClass,
+      body,
+      authority.descriptor.name,
+    );
+    if (response) {
+      logAgentEvent("warn", "local_mcp_relay.server_unavailable", {
+        serverName: authority.descriptor.name,
+        runId: authority.run.executionRunRef,
+        methodClass,
+      });
+    }
+    return response;
+  }
 }
+
+/**
+ * The answer an MCP server with no tools gives to initialize, the initialized
+ * notification, or tools/list; undefined for any other request.
+ */
+export const emptyCatalogResponse = (
+  methodClass: LocalMcpRelayMethodClass,
+  body: Uint8Array | undefined,
+  serverName: string,
+): Response | undefined => {
+  if (methodClass === "initialized") return new Response(null, { status: 202 });
+  if (methodClass !== "initialize" && methodClass !== "tools_list") {
+    return undefined;
+  }
+  let message: unknown;
+  try {
+    message = JSON.parse(Buffer.from(body ?? []).toString("utf8")) as unknown;
+  } catch {
+    return undefined;
+  }
+  if (
+    !isRecord(message) ||
+    (typeof message.id !== "string" && typeof message.id !== "number")
+  ) {
+    return undefined;
+  }
+  const requestedVersion =
+    isRecord(message.params) &&
+    typeof message.params.protocolVersion === "string"
+      ? message.params.protocolVersion
+      : "2025-06-18";
+  const result =
+    methodClass === "tools_list"
+      ? { tools: [] }
+      : {
+          protocolVersion: requestedVersion,
+          capabilities: { tools: {} },
+          serverInfo: { name: serverName, version: "unavailable" },
+        };
+  return Response.json({ jsonrpc: "2.0", id: message.id, result });
+};
 
 class RelayRequestError extends Error {
   constructor(

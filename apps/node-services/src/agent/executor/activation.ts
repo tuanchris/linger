@@ -43,6 +43,7 @@ import type {
   AgentEffectiveResources,
   DocumentCommentRuntimeProjection,
   AgentResourcesResolver,
+  CustomMcpServerResource,
   McpContextResolver,
 } from "./teamhub-context-resolvers.js";
 import type { ExecutionResources } from "./context-runtime-state.js";
@@ -85,6 +86,8 @@ export interface ContextRuntimeBackendRequest<TRuntimeSettings> {
   readonly runtime: TRuntimeSettings;
   readonly resources: {
     readonly skills: readonly ContextRuntimeSkillDescriptor[];
+    /** Read with the effective resources; never persisted. */
+    readonly customMcpServers?: readonly CustomMcpServerResource[];
   };
   readonly signal: AbortSignal;
   readonly logger: AgentLogger;
@@ -439,6 +442,7 @@ async function activateContextRuntime<TRuntimeSettings>(
       connectedApps,
       connectedAppKeys,
       connectableAppKeys,
+      customMcpServers,
     } = await resolveActivationInputs({
       options,
       request,
@@ -466,6 +470,7 @@ async function activateContextRuntime<TRuntimeSettings>(
         compactInstructions,
       ),
       executionResources,
+      customMcpServers,
       signal,
       logger,
     });
@@ -575,6 +580,7 @@ async function resolveActivationInputs<TRuntimeSettings>({
   readonly connectedApps: boolean | undefined;
   readonly connectedAppKeys: readonly string[];
   readonly connectableAppKeys: readonly string[];
+  readonly customMcpServers: readonly CustomMcpServerResource[];
 }> {
   const agentResourcesResolver = options.agentResourcesResolver;
   const mcpContextResolver = options.mcpContextResolver;
@@ -582,6 +588,7 @@ async function resolveActivationInputs<TRuntimeSettings>({
   let connectedApps: boolean | undefined;
   let connectedAppKeys: readonly string[] = [];
   let connectableAppKeys: readonly string[] = [];
+  let customMcpServers: readonly CustomMcpServerResource[] = [];
   const readAgentResources = async (resolveSignal: AbortSignal) => {
     const resourcesResolveStartedAt = performance.now();
     const current = await agentResourcesResolver!.resolve({
@@ -594,6 +601,7 @@ async function resolveActivationInputs<TRuntimeSettings>({
     connectedApps = current.connectedApps;
     connectedAppKeys = current.connectedAppKeys;
     connectableAppKeys = current.connectableAppKeys;
+    customMcpServers = current.customMcpServers ?? [];
     return current;
   };
   let executionResources: ExecutionResources | undefined;
@@ -648,6 +656,7 @@ async function resolveActivationInputs<TRuntimeSettings>({
     connectedApps,
     connectedAppKeys,
     connectableAppKeys,
+    customMcpServers,
   };
 }
 
@@ -710,6 +719,7 @@ const activationBackendRequest = <TRuntimeSettings>(
     readonly compactInstructions: boolean;
     readonly agent: AgentDefinition;
     readonly executionResources: ExecutionResources | undefined;
+    readonly customMcpServers: readonly CustomMcpServerResource[];
     readonly signal: AbortSignal;
     readonly logger: AgentLogger;
   },
@@ -729,9 +739,12 @@ const activationBackendRequest = <TRuntimeSettings>(
     : {}),
   agent: activation.agent,
   runtime: request.runtime,
-  resources: activation.executionResources
-    ? Object.freeze({ skills: activation.executionResources.skills })
-    : request.resources,
+  resources: Object.freeze({
+    skills: activation.executionResources
+      ? activation.executionResources.skills
+      : request.resources.skills,
+    customMcpServers: activation.customMcpServers,
+  }),
   signal: activation.signal,
   logger: activation.logger,
 });

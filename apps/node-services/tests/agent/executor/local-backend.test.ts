@@ -186,6 +186,57 @@ const SECOND = "b".repeat(64);
 const THIRD = "c".repeat(64);
 
 describe("Local Context Runtime backend", () => {
+  it("relays the granted custom MCP servers and sends their descriptors with the Run", async () => {
+    const views = viewContent(FIRST);
+    const { backend, relay, targets } = backendFixture(
+      views.content,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      async () => {},
+    );
+    const descriptor = {
+      name: "archive",
+      relay_url: "https://agent.test/v1/local-mcp-relay/relay-1",
+      relay_token: "relay-token",
+      tool_names: ["search"],
+      expires_at: new Date(Date.now() + 60_000).toISOString(),
+    };
+    relay.register.mockReturnValue([descriptor] as never);
+    const activation = await backend.activate({
+      ...requestFixture(),
+      resources: {
+        skills: [],
+        customMcpServers: [
+          {
+            mcpId: "custom_mcp_server_1",
+            name: "archive",
+            url: "http://192.168.1.20:8080/mcp",
+            toolNames: ["search"],
+            revision: 2,
+          },
+        ],
+      },
+    });
+    await runOnce(activation, "run-custom-mcp");
+    expect(relay.register).toHaveBeenCalledWith(
+      expect.objectContaining({
+        servers: [
+          expect.objectContaining({
+            name: "archive",
+            url: "http://192.168.1.20:8080/mcp",
+            toolNames: ["search"],
+            emptyCatalogWhenUnavailable: true,
+            resolveHeaders: expect.any(Function),
+          }),
+        ],
+      }),
+    );
+    expect(JSON.stringify(targets.at(-1))).toContain(descriptor.relay_url);
+    await activation.deactivate();
+  });
+
   it("waits for the reconnected Runner revision before preparing CLI credentials", async () => {
     let revision = 7;
     const credentials = vi.fn(async (input: { runnerRevision: number }) => {

@@ -1,7 +1,7 @@
 import type { ExecutionContextRef } from "./context-ref.js";
 import type { CliRunContext, AgentInput } from "./provider.js";
 import type { ToolRunContext } from "./types.js";
-import { displayText } from "@linger/service-kit";
+import { displayText, isRecord } from "@linger/service-kit";
 import type {
   OpaqueObject,
   ContextViewRef,
@@ -9,7 +9,12 @@ import type {
   LocalRunResources,
   RuntimeConfig,
 } from "@linger/wire-contracts/runner-gateway/types";
-import { createTeamHubAgentRuntimeStateClient } from "@linger/wire-contracts/teamhub-internal/client";
+import {
+  createTeamHubAgentRuntimeStateClient,
+  issueTeamHubAgentCustomMcpCredential,
+  type TeamHubAgentCallbackFetch,
+} from "@linger/wire-contracts/teamhub-internal/client";
+import type { CustomMcpServerResource } from "./teamhub-context-resolvers.js";
 import type { AgentLogger } from "../observability/agent-log.js";
 import type {
   ContextViewContent,
@@ -43,6 +48,64 @@ import type { RuntimeViewPlan } from "./workspace.js";
 import { COMPACT_INSTRUCTIONS_MAX_CONTEXT_WINDOW } from "../prompt/index.js";
 
 type CliRunContextScope = CliRunContext["scope"];
+
+/**
+ * Relays each granted custom MCP server. Before every request the relay asks
+ * TeamHub for the server's headers, which rechecks the grant, so revoking it
+ * or deleting the server stops the next call. Without TeamHub configuration
+ * no server is relayed.
+ */
+export function customMcpRelayServers(
+  agentId: string,
+  servers: readonly CustomMcpServerResource[],
+  teamhub: TeamHubCliConfigurationSource | undefined,
+  logger: AgentLogger,
+  fetchImplementation?: TeamHubAgentCallbackFetch,
+): readonly LocalMcpRelayServer[] {
+  if (servers.length === 0) return Object.freeze([]);
+  if (!teamhub) {
+    logger.log("warn", "context_runtime.custom_mcp_unconfigured", {
+      serverCount: servers.length,
+    });
+    return Object.freeze([]);
+  }
+  return Object.freeze(
+    servers.map((server) => ({
+      name: server.name,
+      url: server.url,
+      toolNames: server.toolNames,
+      emptyCatalogWhenUnavailable: true,
+      async resolveHeaders(signal: AbortSignal) {
+        const response = await issueTeamHubAgentCustomMcpCredential({
+          baseUrl: teamhub.baseUrl,
+          serviceToken: teamhub.serviceToken,
+          agentId,
+          customMcpServerId: server.mcpId,
+          revision: server.revision,
+          signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+          ...(fetchImplementation ? { fetch: fetchImplementation } : {}),
+        });
+        if (!response.ok) {
+          await response.body?.cancel();
+          throw new Error(
+            `Custom MCP server access is not granted (HTTP ${response.status})`,
+          );
+        }
+        const body = (await response.json()) as unknown;
+        if (
+          !isRecord(body) ||
+          !isRecord(body.headers) ||
+          !Object.values(body.headers).every(
+            (value) => typeof value === "string",
+          )
+        ) {
+          throw new Error("Custom MCP credential is malformed");
+        }
+        return body.headers as Record<string, string>;
+      },
+    })),
+  );
+}
 
 export interface TeamHubCliConfigurationSource {
   readonly baseUrl: string;
@@ -255,9 +318,14 @@ async function activateLocalContextRuntime(
       agentId: request.ref.agentId,
     };
     const skills = contextViewSkills(request.resources.skills);
-    // No Agent Service MCP server rides the Local MCP Relay today, so a Run
-    // registers none.
-    const relayServers: readonly LocalMcpRelayServer[] = Object.freeze([]);
+    // Custom MCP servers the Agent was granted ride the Local MCP Relay; the
+    // Runtime never sees their URL or token.
+    const relayServers = customMcpRelayServers(
+      request.ref.agentId,
+      request.resources.customMcpServers ?? [],
+      options.teamhubFiles,
+      request.logger,
+    );
     const snapshotView = (
       plan: RuntimeViewPlan,
       signal: AbortSignal,

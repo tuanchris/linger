@@ -939,6 +939,37 @@ describe("Context Runtime Activator", () => {
       }
     });
 
+    it("hands the granted custom MCP servers to the backend", async () => {
+      const server = {
+        mcpId: "custom_mcp_server_1",
+        name: "archive",
+        url: "https://mcp.example.test/mcp",
+        toolNames: ["search"],
+        revision: 1,
+      };
+      const harness = wired({
+        services: { resolveUserMemory: vi.fn(async () => undefined) },
+        agentResourcesResolver: {
+          resolve: vi.fn(async () => ({
+            effectiveSha256: "e".repeat(64),
+            skills: [],
+            connectedApps: false,
+            connectedAppKeys: [],
+            connectableAppKeys: [],
+            customMcpServers: [server],
+          })),
+        },
+      });
+      const active = await harness.activate();
+      try {
+        expect(harness.requests[0]!.resources.customMcpServers).toEqual([
+          server,
+        ]);
+      } finally {
+        await active.deactivate();
+      }
+    });
+
     it("logs the agent resource resolution duration and each feature preparation", async () => {
       const logs: CapturedLogEntry[] = [];
       const agentResourcesResolver: AgentResourcesResolver = {

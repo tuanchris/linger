@@ -348,6 +348,20 @@ take precedence.
 - TeamHub configuration snapshots contain JSON Agent configuration only.
   Canonical V0 Skill/MCP descriptors may enter the generated protocol; Skill
   archives, secrets, live objects, and caller-owned host paths may not.
+- Custom MCP servers arrive with the Agent's effective resources, without
+  credentials, and are never persisted in Context state. The local backend
+  registers each on the Local MCP Relay (`customMcpRelayServers`), so the
+  Runtime sees only the relay URL and token. Before every relayed request the
+  relay asks TeamHub for the server's headers, which rechecks the grant; a
+  refusal answers 403 without calling the server. A server that cannot be
+  reached, or whose grant is gone, answers `initialize` and `tools/list` with
+  an empty catalog so the Run's MCP readiness does not fail, while its tool
+  calls still fail. On the message to `provider_ready` path this adds one
+  TeamHub call per MCP handshake request, and only for an Agent with a
+  granted server; the effective resources read itself gains one query.
+  Like Skills, the server list is reread before each Run only in a Meta
+  Context; another Context keeps the servers it activated with, so a server
+  edited since then answers 403 there until that Context activates again.
 - Resolve immutable Skill archives below the trusted Agent dependency root,
   then project verified independent copies into the Runtime workspace. Never
   expose cache directories as writable mounts or share mutable projections.
