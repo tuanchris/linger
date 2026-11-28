@@ -269,9 +269,9 @@ private final class LingerWindowOverlay {
         overlayWindow.isOpaque = false
         overlayWindow.hasShadow = false
         overlayWindow.isReleasedWhenClosed = false
-        overlayWindow.sharingType = .none
+        overlayWindow.sharingType = .readOnly
         overlayWindow.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle]
-        overlayWindow.level = .normal
+        overlayWindow.level = .floating
         overlayWindow.contentView = overlayView
         self.window = overlayWindow
 
@@ -301,13 +301,13 @@ private final class LingerWindowOverlay {
             overlayView.frame = NSRect(origin: .zero, size: paddedFrame.size)
             overlayView.needsDisplay = true
         }
-        let targetLevel: NSWindow.Level = geometry.layer == 0
-            ? .normal
-            : NSWindow.Level(rawValue: geometry.layer)
+        let targetLevel: NSWindow.Level = geometry.layer > 0
+            ? NSWindow.Level(rawValue: geometry.layer + 1)
+            : .floating
         if window.level != targetLevel {
             window.level = targetLevel
         }
-        window.order(.above, relativeTo: Int(windowID))
+        window.orderFrontRegardless()
     }
 
     func close() {
