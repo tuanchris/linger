@@ -896,41 +896,53 @@ def build_report(evidence_dir: Path, candidate: str, reference: str | None, roun
     cand_rows = collect(candidate)
     ref_rows = collect(reference) if reference else {}
     summary = {"suite_version": VERSION, "candidate": candidate, "reference": reference, "rounds": rounds, "cases": {}}
-    cand_pass, cand_total, ref_pass, ref_total = 0, 0, 0, 0
+    cand_pass, cand_missing, ref_pass, ref_missing = 0, 0, 0, 0
+    planned_total = len(CASES) * rounds
     for cid in CASES:
         cr = cand_rows[cid]
         cp = sum(1 for x in cr if x.get("passed"))
+        cmiss = rounds - len(cr)
         cand_pass += cp
-        cand_total += len(cr)
+        cand_missing += cmiss
         c_times = [x["elapsed_seconds"] for x in cr if x.get("passed") and isinstance(x.get("elapsed_seconds"), (int, float))]
-        c_med = round(statistics.median(c_times), 2) if c_times else None
+        c_med = round(statistics.median(c_times), 2) if (len(cr) == rounds and c_times) else None
         entry = {
             "inspired_by": CASE_META[cid]["inspired_by"],
-            "candidate_pass": f"{cp}/{len(cr)}",
+            "candidate_pass": f"{cp}/{rounds}",
+            "candidate_missing": cmiss,
             "candidate_median_s": c_med,
         }
         if reference:
             rr = ref_rows[cid]
             rp = sum(1 for x in rr if x.get("passed"))
+            rmiss = rounds - len(rr)
             ref_pass += rp
-            ref_total += len(rr)
+            ref_missing += rmiss
             r_times = [x["elapsed_seconds"] for x in rr if x.get("passed") and isinstance(x.get("elapsed_seconds"), (int, float))]
-            r_med = round(statistics.median(r_times), 2) if r_times else None
-            entry["reference_pass"] = f"{rp}/{len(rr)}"
+            r_med = round(statistics.median(r_times), 2) if (len(rr) == rounds and r_times) else None
+            entry["reference_pass"] = f"{rp}/{rounds}"
+            entry["reference_missing"] = rmiss
             entry["reference_median_s"] = r_med
-            if c_med is not None and r_med and r_med > 0:
+            if len(cr) == rounds and len(rr) == rounds and c_med is not None and r_med and r_med > 0:
                 entry["ratio_pct"] = round(100.0 * c_med / r_med, 1)
         summary["cases"][cid] = entry
-    summary["candidate_accuracy"] = f"{cand_pass}/{cand_total}"
+    summary["candidate_accuracy"] = f"{cand_pass}/{planned_total}"
+    summary["candidate_missing"] = cand_missing
     if reference:
-        summary["reference_accuracy"] = f"{ref_pass}/{ref_total}"
+        summary["reference_accuracy"] = f"{ref_pass}/{planned_total}"
+        summary["reference_missing"] = ref_missing
     return summary
 
 
 def format_markdown(rep: dict) -> str:
     lines = [f"### Tier 3 Hard CUA Report (`{rep['suite_version']}`)", ""]
+    cand_miss = rep.get("candidate_missing", 0)
+    ref_miss = rep.get("reference_missing", 0)
     if rep.get("reference"):
-        lines.append(f"- **{rep['candidate']}**: `{rep['candidate_accuracy']}` vs **{rep['reference']}**: `{rep['reference_accuracy']}`")
+        miss_note = ""
+        if cand_miss or ref_miss:
+            miss_note = f" (missing grades: {rep['candidate']}={cand_miss}, {rep['reference']}={ref_miss})"
+        lines.append(f"- **{rep['candidate']}**: `{rep['candidate_accuracy']}` vs **{rep['reference']}**: `{rep['reference_accuracy']}`{miss_note}")
         lines.append("")
         lines.append("| Case | Inspired By | Linger Pass | Linger Median | Codex Pass | Codex Median | Ratio |")
         lines.append("| --- | --- | --- | --- | --- | --- | --- |")
@@ -938,15 +950,19 @@ def format_markdown(rep: dict) -> str:
             cm = f"{row['candidate_median_s']}s" if row["candidate_median_s"] is not None else "-"
             rm = f"{row['reference_median_s']}s" if row.get("reference_median_s") is not None else "-"
             rat = f"{row['ratio_pct']}%" if row.get("ratio_pct") is not None else "-"
-            lines.append(f"| `{cid}` | {row['inspired_by']} | {row['candidate_pass']} | {cm} | {row.get('reference_pass','-')} | {rm} | {rat} |")
+            cpass = row["candidate_pass"] + (f" ({row['candidate_missing']} missing)" if row.get("candidate_missing") else "")
+            rpass = row.get("reference_pass", "-") + (f" ({row['reference_missing']} missing)" if row.get("reference_missing") else "")
+            lines.append(f"| `{cid}` | {row['inspired_by']} | {cpass} | {cm} | {rpass} | {rm} | {rat} |")
     else:
-        lines.append(f"- **{rep['candidate']}**: `{rep['candidate_accuracy']}`")
+        miss_note = f" (missing grades: {cand_miss})" if cand_miss else ""
+        lines.append(f"- **{rep['candidate']}**: `{rep['candidate_accuracy']}`{miss_note}")
         lines.append("")
         lines.append("| Case | Inspired By | Pass | Median |")
         lines.append("| --- | --- | --- | --- |")
         for cid, row in rep["cases"].items():
             cm = f"{row['candidate_median_s']}s" if row["candidate_median_s"] is not None else "-"
-            lines.append(f"| `{cid}` | {row['inspired_by']} | {row['candidate_pass']} | {cm} |")
+            cpass = row["candidate_pass"] + (f" ({row['candidate_missing']} missing)" if row.get("candidate_missing") else "")
+            lines.append(f"| `{cid}` | {row['inspired_by']} | {cpass} | {cm} |")
     return "\n".join(lines) + "\n"
 
 

@@ -9,7 +9,7 @@ import time
 from fixture import CASES, announce, dataset
 
 
-def run(task, out, stop):
+def run(task, out, stop, code_override=None):
     gtk = ct.CDLL(ctypes.util.find_library("gtk-3") or "libgtk-3.so.0")
     gobj = ct.CDLL(ctypes.util.find_library("gobject-2.0") or "libgobject-2.0.so.0")
     glib = ct.CDLL(ctypes.util.find_library("glib-2.0") or "libglib-2.0.so.0")
@@ -47,7 +47,7 @@ def run(task, out, stop):
     button = fn(gtk, "gtk_button_new_with_label", p, s)
     connect = fn(gobj, "g_signal_connect_data", ct.c_ulong, p, s, p, p, p, i)
 
-    code = dataset(task)[0]
+    code = code_override if code_override is not None else dataset(task)[0]
     choices = ["Amber", "Blue", "Green"]
     stage = 0
     buttons = {}

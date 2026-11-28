@@ -203,3 +203,27 @@ func TestValidateWindowsOpenURL(t *testing.T) {
 		}
 	}
 }
+
+func TestCallWindowsOpenURLRefusesWhenJournalBlocked(t *testing.T) {
+	journal, err := openJournal(filepath.Join(t.TempDir(), "action.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := journal.begin(t.Context(), actionIdentity{AgentID: "a1", OperationID: "op-prev", Session: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := receipt.finish(false); err != nil {
+		t.Fatal(err)
+	}
+
+	c := &cuaSession{
+		label: "s2",
+		op: &operation{
+			manager: &Manager{journal: journal},
+		},
+	}
+	if _, err := c.callWindowsOpenURL(t.Context(), json.RawMessage(`{"url":"https://example.com/"}`)); err == nil || !strings.Contains(err.Error(), "COMPUTER_ACTION_UNKNOWN") {
+		t.Fatalf("expected journal block on open_url, got err=%v", err)
+	}
+}

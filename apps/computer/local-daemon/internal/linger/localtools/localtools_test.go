@@ -1515,7 +1515,7 @@ func TestLocalToolCuaMacKeysNeverReachAnotherWindow(t *testing.T) {
 		fronted                int
 	}{
 		{"window behind its own sheet", "sheet", `{"pid":42,"window_id":9,"keys":["cmd","shift","g"]}`, `window 9 is not the app's front window; window 12 "" of this app is in front of it`, []int{42}, 0},
-		{"nonexistent window_id", "window-view", `{"pid":42,"window_id":999,"key":"a"}`, `window 999 is not the app's front window; window 9 "b" of this app is in front of it`, []int{42}, 0},
+		{"window behind the app's front window", "window-view", `{"pid":42,"window_id":7,"key":"a"}`, `window 7 is not the app's front window; window 9 "b" of this app is in front of it`, []int{42}, 0},
 		{"user keeps another app in front", "window-view", `{"pid":42,"text":"secret"}`, "did not come to the front; the front app has pid 99", []int{99}, 3},
 		{"no pid", "window-view", `{"key":"a"}`, "COMPUTER_TARGET_REQUIRED", []int{42}, 0},
 		{"desktop scope", "window-view", `{"pid":42,"key":"a","scope":"desktop"}`, "COMPUTER_TARGET_REQUIRED", []int{42}, 0},
@@ -1637,7 +1637,7 @@ func TestLocalToolCuaRunActionsSendsMacKeysOneByOne(t *testing.T) {
 	stubFront(t, 42)
 	result, err = c.call(t.Context(), "run_actions", json.RawMessage(`{"actions":[
 		{"tool":"scroll","pid":42,"window_id":9,"direction":"down"},
-		{"tool":"press_key","pid":42,"window_id":999,"key":"a"},
+		{"tool":"press_key","pid":42,"window_id":7,"key":"a"},
 		{"tool":"scroll","pid":42,"window_id":9,"direction":"up"}]}`))
 	if err != nil || !failed(result) || !strings.Contains(string(result), "Step 2 was not sent: COMPUTER_INPUT_NOT_SENT") || !strings.Contains(string(result), `"completed_steps":1`) || !strings.Contains(string(result), "Step 3 was not sent.") {
 		t.Fatalf("result=%s err=%v", result, err)
@@ -2359,161 +2359,165 @@ func TestLocalToolCuaMacAgentChromePicksTheWindowWithTabs(t *testing.T) {
 }
 
 func TestLocalToolCuaCodexOptimizations(t *testing.T) {
-	// 1. includeAppWindow keeps ordinary windows and on-screen floating/modal utility
-	// panels (>40x40), while excluding tiny overlays, offscreen panels, and menu bars.
-	ordinary := listedWindow{WindowID: 1, Layer: 0, IsOnScreen: true}
-	floatingPanel := listedWindow{WindowID: 2, Layer: 3, IsOnScreen: true}
-	floatingPanel.Bounds.Width, floatingPanel.Bounds.Height = 260, 420
-	modalPanelWin := listedWindow{WindowID: 3, Layer: 8, IsOnScreen: true}
-	modalPanelWin.Bounds.Width, modalPanelWin.Bounds.Height = 320, 180
-	tinyPanel := listedWindow{WindowID: 4, Layer: 3, IsOnScreen: true}
-	tinyPanel.Bounds.Width, tinyPanel.Bounds.Height = 40, 40
-	offscreenPanel := listedWindow{WindowID: 5, Layer: 3, IsOnScreen: false}
-	offscreenPanel.Bounds.Width, offscreenPanel.Bounds.Height = 300, 300
-	menuBar := listedWindow{WindowID: 6, Layer: 24, IsOnScreen: true}
-	menuBar.Bounds.Width, menuBar.Bounds.Height = 1440, 28
-	if !includeAppWindow(ordinary) || !includeAppWindow(floatingPanel) || !includeAppWindow(modalPanelWin) {
-		t.Fatal("ordinary, floating, and modal panels should be included")
-	}
-	if includeAppWindow(tinyPanel) || includeAppWindow(offscreenPanel) || includeAppWindow(menuBar) {
-		t.Fatal("tiny, offscreen, or menu-bar windows should be excluded")
-	}
-
-	// 2. set_value is exposed in cuaTools, inputTools, textResultTools, locatorTools, and macCompactTools.
-	if !cuaTools["set_value"] || !inputTools["set_value"] || !textResultTools["set_value"] || !locatorTools["set_value"] {
-		t.Fatal("set_value missing from Cua tool maps")
-	}
-	if _, ok := macCompactTools["set_value"]; !ok {
-		t.Fatal("set_value missing from macCompactTools")
-	}
-
-	// 3. desktopScoped routes desktop-scoped pointer/drag/scroll tools cleanly.
-	for _, toolName := range []string{"drag", "click", "double_click", "right_click", "scroll", "move_cursor"} {
-		if !desktopScoped(toolName, map[string]any{"scope": "desktop"}) {
-			t.Fatalf("desktopScoped(%q, desktop) = false, want true", toolName)
+	t.Run("includeAppWindow floating panels", func(t *testing.T) {
+		ordinary := listedWindow{WindowID: 1, Layer: 0, IsOnScreen: true}
+		floatingPanel := listedWindow{WindowID: 2, Layer: 3, IsOnScreen: true}
+		floatingPanel.Bounds.Width, floatingPanel.Bounds.Height = 260, 420
+		modalPanelWin := listedWindow{WindowID: 3, Layer: 8, IsOnScreen: true}
+		modalPanelWin.Bounds.Width, modalPanelWin.Bounds.Height = 320, 180
+		tinyPanel := listedWindow{WindowID: 4, Layer: 3, IsOnScreen: true}
+		tinyPanel.Bounds.Width, tinyPanel.Bounds.Height = 40, 40
+		offscreenPanel := listedWindow{WindowID: 5, Layer: 3, IsOnScreen: false}
+		offscreenPanel.Bounds.Width, offscreenPanel.Bounds.Height = 300, 300
+		menuBar := listedWindow{WindowID: 6, Layer: 24, IsOnScreen: true}
+		menuBar.Bounds.Width, menuBar.Bounds.Height = 1440, 28
+		if !includeAppWindow(ordinary) || !includeAppWindow(floatingPanel) || !includeAppWindow(modalPanelWin) {
+			t.Fatal("ordinary, floating, and modal panels should be included")
 		}
-		if desktopScoped(toolName, map[string]any{"scope": "window"}) {
-			t.Fatalf("desktopScoped(%q, window) = true, want false", toolName)
+		if includeAppWindow(tinyPanel) || includeAppWindow(offscreenPanel) || includeAppWindow(menuBar) {
+			t.Fatal("tiny, offscreen, or menu-bar windows should be excluded")
 		}
-	}
-	for _, keyTool := range []string{"press_key", "hotkey", "type_text"} {
-		if desktopScoped(keyTool, map[string]any{"scope": "desktop"}) {
-			t.Fatalf("desktopScoped(%q, desktop) = true, want false", keyTool)
-		}
-	}
+	})
 
-	// 4. withWindowState uses since:"latest" when a baseline exists and falls back on reindexed/error.
-	clientEnd, driverEnd := net.Pipe()
-	client := &mcpClient{stdin: clientEnd, stdout: clientEnd, done: make(chan struct{}), pending: map[uint64]chan rpcReply{}, writeSlot: make(chan struct{}, 1)}
-	go client.read()
-	t.Cleanup(func() { _ = driverEnd.Close(); _ = clientEnd.Close(); <-client.done })
-	var seenReads []map[string]any
-	var readStep atomic.Int32
-	go func() {
-		dec, enc := json.NewDecoder(driverEnd), json.NewEncoder(driverEnd)
-		for {
-			var req struct {
-				ID     uint64
-				Params struct {
-					Name      string
-					Arguments map[string]any
+	t.Run("set_value tool registration", func(t *testing.T) {
+		if !cuaTools["set_value"] || !inputTools["set_value"] || !textResultTools["set_value"] || !locatorTools["set_value"] {
+			t.Fatal("set_value missing from Cua tool maps")
+		}
+		if _, ok := macCompactTools["set_value"]; !ok {
+			t.Fatal("set_value missing from macCompactTools")
+		}
+	})
+
+	t.Run("desktopScopedForOS restricts desktop inputs to macOS move_cursor and drag", func(t *testing.T) {
+		for _, toolName := range []string{"move_cursor", "drag"} {
+			if !desktopScopedForOS("darwin", toolName, map[string]any{"scope": "desktop"}) {
+				t.Fatalf("darwin desktopScopedForOS(%q, desktop) = false, want true", toolName)
+			}
+			if desktopScopedForOS("darwin", toolName, map[string]any{"scope": "window"}) {
+				t.Fatalf("darwin desktopScopedForOS(%q, window) = true, want false", toolName)
+			}
+			if desktopScopedForOS("windows", toolName, map[string]any{"scope": "desktop"}) {
+				t.Fatalf("windows desktopScopedForOS(%q, desktop) = true, want false", toolName)
+			}
+		}
+		for _, blocked := range []string{"click", "double_click", "right_click", "scroll", "press_key", "hotkey", "type_text"} {
+			if desktopScopedForOS("darwin", blocked, map[string]any{"scope": "desktop"}) {
+				t.Fatalf("darwin desktopScopedForOS(%q, desktop) = true, want false", blocked)
+			}
+			if desktopScopedForOS("windows", blocked, map[string]any{"scope": "desktop"}) {
+				t.Fatalf("windows desktopScopedForOS(%q, desktop) = true, want false", blocked)
+			}
+		}
+	})
+
+	t.Run("withWindowState delta and owned-window probe gating", func(t *testing.T) {
+		shortenForTest(t, &windowViewDelay, 0)
+		clientEnd, driverEnd := net.Pipe()
+		client := &mcpClient{stdin: clientEnd, stdout: clientEnd, done: make(chan struct{}), pending: map[uint64]chan rpcReply{}, writeSlot: make(chan struct{}, 1)}
+		go client.read()
+		t.Cleanup(func() { _ = driverEnd.Close(); _ = clientEnd.Close(); <-client.done })
+		var seenReads []map[string]any
+		var readStep atomic.Int32
+		go func() {
+			dec, enc := json.NewDecoder(driverEnd), json.NewEncoder(driverEnd)
+			for {
+				var req struct {
+					ID     uint64
+					Params struct {
+						Name      string
+						Arguments map[string]any
+					}
 				}
-			}
-			if dec.Decode(&req) != nil {
-				return
-			}
-			var reply any
-			switch req.Params.Name {
-			case "get_window_state":
-				seenReads = append(seenReads, req.Params.Arguments)
-				switch readStep.Add(1) {
-				case 1:
-					reply = map[string]any{"content": []map[string]string{{"type": "text", "text": "window_id=7 pid=42 snapshot_id=s02 since_status=diff\n~ [1] Button \"OK\""}}, "structuredContent": map[string]any{"snapshot_id": "s02", "pid": 42, "window_id": 7, "since": "s01", "since_status": "diff", "tree_diff": "~ [1] Button \"OK\""}}
-				case 2:
-					reply = map[string]any{"content": []map[string]string{{"type": "text", "text": "window_id=7 pid=42 snapshot_id=s03 since_status=diff\nreindexed: shifted"}}}
+				if dec.Decode(&req) != nil {
+					return
+				}
+				var reply any
+				switch req.Params.Name {
+				case "get_window_state":
+					seenReads = append(seenReads, req.Params.Arguments)
+					switch readStep.Add(1) {
+					case 1:
+						reply = map[string]any{"content": []map[string]string{{"type": "text", "text": "window_id=7 pid=42 snapshot_id=s02 since_status=diff\n~ [1] Button \"OK\""}}, "structuredContent": map[string]any{"snapshot_id": "s02", "pid": 42, "window_id": 7, "since": "s01", "since_status": "diff", "tree_diff": "~ [1] Button \"OK\""}}
+					case 2:
+						reply = map[string]any{"content": []map[string]string{{"type": "text", "text": "window_id=7 pid=42 snapshot_id=s03 since_status=diff\nreindexed: shifted"}}}
+					default:
+						reply = map[string]any{"content": []map[string]string{{"type": "text", "text": "window_id=7 pid=42 snapshot_id=s04\n- [1] Button \"OK\""}}}
+					}
+				case "list_windows":
+					reply = map[string]any{"content": []any{}, "structuredContent": map[string]any{"windows": []map[string]any{
+						{"window_id": 7, "pid": 42, "title": "Notepad", "is_on_screen": true},
+						{"window_id": 88, "pid": 42, "title": "Save As", "is_on_screen": true},
+					}}}
 				default:
-					reply = map[string]any{"content": []map[string]string{{"type": "text", "text": "window_id=7 pid=42 snapshot_id=s04\n- [1] Button \"OK\""}}}
+					reply = map[string]any{"content": []map[string]string{{"type": "text", "text": "ok"}}}
 				}
-			case "list_windows":
-				reply = map[string]any{"content": []any{}, "structuredContent": map[string]any{"windows": []map[string]any{
-					{"window_id": 7, "pid": 42, "title": "Notepad", "is_on_screen": true},
-					{"window_id": 88, "pid": 42, "title": "Save As", "is_on_screen": true},
-				}}}
-			default:
-				reply = map[string]any{"content": []map[string]string{{"type": "text", "text": "ok"}}}
+				if enc.Encode(map[string]any{"id": req.ID, "result": reply}) != nil {
+					return
+				}
 			}
-			if enc.Encode(map[string]any{"id": req.ID, "result": reply}) != nil {
-				return
-			}
+		}()
+		var gen atomic.Uint64
+		snaps := newSnapshotRows(&gen)
+		snaps.record(windowRead{Snapshot: "s01", PID: 42, Window: 7, Tree: "- [1] Button \"OK\""})
+		c := &cuaSession{op: &operation{}, client: client, snapshots: snaps}
+
+		// First withWindowState uses since:"latest" because baseline s01 exists.
+		out1 := c.withWindowState(t.Context(), "click", map[string]any{"pid": 42.0, "window_id": 7.0, "session": "s"}, json.RawMessage(`{"content":[{"type":"text","text":"clicked"}]}`), "")
+		if !strings.Contains(string(out1), "since_status=diff") || len(seenReads) != 1 || seenReads[0]["since"] != "latest" {
+			t.Fatalf("expected delta readback, got out=%s reads=%v", out1, seenReads)
 		}
-	}()
-	var gen atomic.Uint64
-	snaps := newSnapshotRows(&gen)
-	snaps.record(windowRead{Snapshot: "s01", PID: 42, Window: 7, Tree: "- [1] Button \"OK\""})
-	c := &cuaSession{op: &operation{}, client: client, snapshots: snaps}
-	windowViewDelay = 0
-	t.Cleanup(func() { windowViewDelay = 100 * time.Millisecond })
-
-	// First withWindowState uses since:"latest" because baseline s01 exists.
-	out1 := c.withWindowState(t.Context(), map[string]any{"pid": 42.0, "window_id": 7.0, "session": "s"}, json.RawMessage(`{"content":[{"type":"text","text":"clicked"}]}`), "")
-	if !strings.Contains(string(out1), "since_status=diff") || len(seenReads) != 1 || seenReads[0]["since"] != "latest" {
-		t.Fatalf("expected delta readback, got out=%s reads=%v", out1, seenReads)
-	}
-	// Second withWindowState sees reindexed: and falls back cleanly to a full read.
-	out2 := c.withWindowState(t.Context(), map[string]any{"pid": 42.0, "window_id": 7.0, "session": "s"}, json.RawMessage(`{"content":[{"type":"text","text":"clicked"}]}`), "")
-	if !strings.Contains(string(out2), "snapshot_id=s04") || len(seenReads) != 3 || seenReads[1]["since"] != "latest" || seenReads[2]["since"] != nil {
-		t.Fatalf("expected full fallback on reindexed delta, got out=%s reads=%v", out2, seenReads)
-	}
-
-	// 5. Windows owned-modal HWND detection reports new top-level dialog once.
-	c.recordWindowsKnown("get_window_state", map[string]any{"pid": 42.0, "window_id": 7.0}, json.RawMessage(`{"content":[]}`))
-	notes1 := c.detectNewOwnedWindows(t.Context(), "windows", 42.0, 7.0, "s")
-	if len(notes1) != 1 || !strings.Contains(string(notes1[0]), `NEW_OWNED_WINDOW window_id=88 title=\"Save As\"`) {
-		t.Fatalf("expected NEW_OWNED_WINDOW note, got %s", notes1)
-	}
-	notes2 := c.detectNewOwnedWindows(t.Context(), "windows", 42.0, 7.0, "s")
-	if len(notes2) != 0 {
-		t.Fatalf("expected no duplicate NEW_OWNED_WINDOW note, got %s", notes2)
-	}
-	if nonWin := c.detectNewOwnedWindows(t.Context(), "darwin", 42.0, 7.0, "s"); len(nonWin) != 0 {
-		t.Fatalf("non-windows should not emit owned notes: %s", nonWin)
-	}
-
-	// 6. Double-click fallback detection recognizes both AXOpen -25205 and Cannot resolve screen center.
-	if !isDoubleClickFallbackError(json.RawMessage(`{"isError":true,"content":[{"type":"text","text":"Cannot resolve screen center for element [52]"}]}`)) {
-		t.Fatal("expected Cannot resolve screen center to trigger fallback")
-	}
-	if !isDoubleClickFallbackError(json.RawMessage(`{"isError":true,"content":[{"type":"text","text":"AXOpen returned -25205"}]}`)) {
-		t.Fatal("expected AXOpen -25205 to trigger fallback")
-	}
-}
-
-func TestLocalToolCuaMacAutoRaisesSameAppWindow(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("macOS focus routing only")
-	}
-	windowViewDelay = 0
-	t.Cleanup(func() { windowViewDelay = 100 * time.Millisecond })
-	stubModalPanels(t)
-	marker := filepath.Join(t.TempDir(), "calls.jsonl")
-	c := cuaFixtureSession(t, "window-view", marker)
-	stubFront(t, 42)
-	// App 42 is already frontmost with window 9 "b" in front; targeting window 7
-	// of the same app auto-raises window 7 instead of failing with COMPUTER_INPUT_NOT_SENT.
-	if _, err := c.call(t.Context(), "press_key", json.RawMessage(`{"pid":42,"window_id":7,"key":"a"}`)); err != nil {
-		t.Fatalf("expected same-app window auto-raise to succeed, got err=%v", err)
-	}
-	calls := fixtureCalls(t, marker)
-	raised := false
-	for _, call := range calls {
-		if call.Name == "bring_to_front" && call.Arguments["window_id"] == float64(7) {
-			raised = true
+		// Second withWindowState sees reindexed: and falls back cleanly to a full read.
+		out2 := c.withWindowState(t.Context(), "click", map[string]any{"pid": 42.0, "window_id": 7.0, "session": "s"}, json.RawMessage(`{"content":[{"type":"text","text":"clicked"}]}`), "")
+		if !strings.Contains(string(out2), "snapshot_id=s04") || len(seenReads) != 3 || seenReads[1]["since"] != "latest" || seenReads[2]["since"] != nil {
+			t.Fatalf("expected full fallback on reindexed delta, got out=%s reads=%v", out2, seenReads)
 		}
-	}
-	if !raised {
-		t.Fatalf("expected bring_to_front for window 7, got calls=%v", calls)
-	}
-	if err := c.drain(); err != nil {
-		t.Fatal(err)
-	}
+
+		// Without a list_windows baseline, get_window_state never seeds winKnown and probing stays off.
+		c.recordWindowsKnown("get_window_state", map[string]any{"pid": 42.0, "window_id": 7.0}, json.RawMessage(`{"content":[]}`))
+		if c.shouldProbeOwnedWindows("windows", "click", 42.0, true, false, nil) {
+			t.Fatal("shouldProbeOwnedWindows should require a list_windows baseline")
+		}
+		if notes := c.detectNewOwnedWindows(t.Context(), "windows", 42.0, 7.0, "s"); len(notes) != 0 {
+			t.Fatalf("expected no probe without list_windows baseline, got %s", notes)
+		}
+
+		// Seeding from list_windows enables probing only on click/key/hotkey with unchanged/reindexed/unavailable readback.
+		c.recordWindowsKnown("list_windows", map[string]any{"pid": 42.0}, json.RawMessage(`{"structuredContent":{"windows":[{"window_id":7,"pid":42,"title":"Notepad","is_on_screen":true}]}}`))
+		changedRead := []json.RawMessage{json.RawMessage(`{"type":"text","text":"window_id=7 pid=42 snapshot_id=s02 since_status=diff\n~ [1] Button \"OK\""}`)}
+		unchangedRead := []json.RawMessage{json.RawMessage(`{"type":"text","text":"window_id=7 pid=42 snapshot_id=s02 since_status=no_change\nno change since s01."}`)}
+		if c.shouldProbeOwnedWindows("windows", "click", 42.0, false, false, changedRead) {
+			t.Fatal("should not probe on normal changed readback")
+		}
+		if c.shouldProbeOwnedWindows("windows", "type_text", 42.0, false, false, unchangedRead) {
+			t.Fatal("should not probe on type_text")
+		}
+		if !c.shouldProbeOwnedWindows("windows", "hotkey", 42.0, false, false, unchangedRead) ||
+			!c.shouldProbeOwnedWindows("windows", "click", 42.0, false, true, changedRead) ||
+			!c.shouldProbeOwnedWindows("windows", "press_key", 42.0, true, false, nil) {
+			t.Fatal("expected probe on unchanged, reindexed, or unavailable readback")
+		}
+
+		notes1 := c.detectNewOwnedWindows(t.Context(), "windows", 42.0, 7.0, "s")
+		if len(notes1) != 1 || !strings.Contains(string(notes1[0]), `NEW_OWNED_WINDOW window_id=88 title=\"Save As\"`) {
+			t.Fatalf("expected NEW_OWNED_WINDOW note, got %s", notes1)
+		}
+		if notes2 := c.detectNewOwnedWindows(t.Context(), "windows", 42.0, 7.0, "s"); len(notes2) != 0 {
+			t.Fatalf("expected no duplicate NEW_OWNED_WINDOW note, got %s", notes2)
+		}
+		if nonWin := c.detectNewOwnedWindows(t.Context(), "darwin", 42.0, 7.0, "s"); len(nonWin) != 0 {
+			t.Fatalf("non-windows should not emit owned notes: %s", nonWin)
+		}
+	})
+
+	t.Run("isDoubleClickFallbackError requires structured code or OSStatus", func(t *testing.T) {
+		if isDoubleClickFallbackError(json.RawMessage(`{"isError":true,"content":[{"type":"text","text":"Cannot resolve screen center for element [52]"}]}`)) {
+			t.Fatal("bare prose without structured code and refused effect must not trigger fallback")
+		}
+		if !isDoubleClickFallbackError(json.RawMessage(`{"isError":true,"structuredContent":{"code":"cannot_resolve_screen_center","effect":"refused"},"content":[{"type":"text","text":"refused"}]}`)) {
+			t.Fatal("expected structured cannot_resolve_screen_center refusal to trigger fallback")
+		}
+		if !isDoubleClickFallbackError(json.RawMessage(`{"isError":true,"content":[{"type":"text","text":"AXOpen returned -25205"}]}`)) {
+			t.Fatal("expected AXOpen -25205 to trigger fallback")
+		}
+	})
 }

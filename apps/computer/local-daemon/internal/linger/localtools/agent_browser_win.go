@@ -248,14 +248,21 @@ func (c *cuaSession) listAllWindows(ctx context.Context) ([]listedWindowWithPID,
 		return nil, err
 	}
 	var listed struct {
+		IsError    bool `json:"isError"`
 		Structured struct {
-			Windows []listedWindowWithPID `json:"windows"`
+			Windows *[]listedWindowWithPID `json:"windows"`
 		} `json:"structuredContent"`
 	}
 	if err := json.Unmarshal(read, &listed); err != nil {
 		return nil, err
 	}
-	return listed.Structured.Windows, nil
+	if listed.IsError {
+		return nil, errors.New("list_windows returned an error")
+	}
+	if listed.Structured.Windows == nil {
+		return nil, errors.New("list_windows response missing windows list")
+	}
+	return *listed.Structured.Windows, nil
 }
 
 func (c *cuaSession) waitWindowsAgentBrowserWindow(ctx context.Context, b windowsAgentBrowser, before map[float64]bool, site string) (listedWindowWithPID, error) {

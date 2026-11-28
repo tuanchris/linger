@@ -57,6 +57,8 @@ func TestWorkspacePreviewRewritesAndServesWorkspaceFilesOnly(t *testing.T) {
 	}
 	escapeLink := filepath.Join(workDir, "escape.html")
 	symlinkCreated := os.Symlink(secretPath, escapeLink) == nil
+	dotLink := filepath.Join(workDir, "dotlink.txt")
+	dotSymlinkCreated := os.Symlink(dotEnvPath, dotLink) == nil
 
 	op := &operation{spec: provider.OperationSpec{WorkingDirectory: workDir}, cancel: func() {}}
 	t.Cleanup(func() { op.preview.close() })
@@ -133,6 +135,16 @@ func TestWorkspacePreviewRewritesAndServesWorkspaceFilesOnly(t *testing.T) {
 		_ = symResp.Body.Close()
 		if symResp.StatusCode != http.StatusForbidden {
 			t.Fatalf("symlink escape over HTTP status = %d, want 403", symResp.StatusCode)
+		}
+	}
+	if dotSymlinkCreated {
+		dotResp, err := http.Get(op.preview.baseURL + "dotlink.txt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = dotResp.Body.Close()
+		if dotResp.StatusCode != http.StatusForbidden {
+			t.Fatalf("symlink to dotfile over HTTP status = %d, want 403", dotResp.StatusCode)
 		}
 	}
 

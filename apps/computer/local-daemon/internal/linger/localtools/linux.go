@@ -74,7 +74,17 @@ func (op *operation) linuxComputerCall(ctx context.Context, name string, args js
 		return op.reportBlocker(args)
 	}
 	if name == "launch_app" {
-		return op.launchLinuxAgentBrowser(ctx, args)
+		lease, err := op.beginDesktop(ctx, true)
+		if err != nil {
+			return nil, err
+		}
+		result, err := op.launchLinuxAgentBrowser(lease.ToolContext(), args)
+		confirmed := !errors.Is(err, errOutcomeUnknown)
+		lease.Finish(confirmed)
+		if !confirmed {
+			op.markUnknown()
+		}
+		return result, err
 	}
 	if name == "run_actions" {
 		return op.runActions(ctx, args)

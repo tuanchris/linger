@@ -896,9 +896,13 @@ func TestWindowDiffCacheNumericIndexSetValueAndPaste(t *testing.T) {
 		case 5:
 			return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": "window_id=8 pid=42 snapshot_id=s05 since_status=diff\nreindexed: rows shifted\n+ [9] AXButton \"Done\""}}})
 		case 6:
-			return json.RawMessage(`{"content":[{"type":"text","text":"copied"}]}`), nil
+			return json.RawMessage(`{"content":[{"type":"text","text":"user-prior-clip"}]}`), nil
 		case 7:
+			return json.RawMessage(`{"content":[{"type":"text","text":"copied"}]}`), nil
+		case 8:
 			return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": "window_id=8 pid=42 snapshot_id=s06\n- [9] AXButton \"Done\""}}})
+		case 9:
+			return json.RawMessage(`{"content":[{"type":"text","text":"restored"}]}`), nil
 		default:
 			return nil, errors.New("unexpected call")
 		}
@@ -920,13 +924,55 @@ return {removedErr, reindexedErr, done: v.text.includes("Done")};
 	if !strings.Contains(string(res.Value), `"done":true`) || !strings.Contains(string(res.Value), "No control matches") || !strings.Contains(string(res.Value), "No control with index [2]") {
 		t.Fatalf("unexpected result: %s", res.Value)
 	}
-	if len(calls) != 7 ||
+	if len(calls) != 9 ||
 		!strings.Contains(calls[1], `"element_token":"s01:1"`) ||
 		!strings.Contains(calls[2], `"element_token":"s02:2"`) ||
 		!strings.Contains(calls[3], `set_value:`) || !strings.Contains(calls[3], `"element_token":"s03:3"`) || !strings.Contains(calls[3], `"value":1.5`) ||
 		!strings.Contains(calls[4], `"element_token":"s04:2"`) ||
-		!strings.Contains(calls[5], `clipboard_write:{"text":"hello\nworld"}`) ||
-		!strings.Contains(calls[6], `hotkey:`) {
+		calls[5] != `clipboard_read:{}` ||
+		calls[6] != `clipboard_write:{"text":"hello\nworld"}` ||
+		!strings.Contains(calls[7], `hotkey:`) ||
+		calls[8] != `clipboard_write:{"text":"user-prior-clip"}` {
 		t.Fatalf("unexpected calls:\n%s", strings.Join(calls, "\n"))
+	}
+}
+
+func TestWindowDeltaBaselineMismatchReReadsFullState(t *testing.T) {
+	var calls []string
+	step := 0
+	r := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
+		calls = append(calls, c.Method+":"+string(c.Arguments))
+		step++
+		switch step {
+		case 1:
+			return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": "window_id=8 pid=42 snapshot_id=s01\n- [1] AXButton \"Save\""}}})
+		case 2:
+			// Returns a diff whose baseline s04 does NOT match cached s01.
+			return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": "window_id=8 pid=42 snapshot_id=s05 since_status=diff\nsince s04: 0 added, 1 changed, 0 removed.\n~ [2] AXButton \"Other\""}}})
+		case 3:
+			// Full fallback re-read triggered automatically by baseline mismatch.
+			return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": "window_id=8 pid=42 snapshot_id=s06\n- [5] AXButton \"Fresh\""}}})
+		case 4:
+			return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": "window_id=8 pid=42 snapshot_id=s07\n- [5] AXButton \"Fresh\""}}})
+		default:
+			return nil, errors.New("unexpected call")
+		}
+	}, Limits{})
+
+	res := execute(t, r, `
+let v = await ui.window(42, 8).observe();
+v = await v.click("AXButton", "Save");
+let staleErr = "";
+try { await v.click("AXButton", "Other"); } catch (e) { staleErr = e.message; }
+v = await v.click("AXButton", "Fresh");
+return {staleErr, fresh: v.text.includes("Fresh")};
+`)
+	if !strings.Contains(string(res.Value), `"fresh":true`) || !strings.Contains(string(res.Value), "No control matches") {
+		t.Fatalf("unexpected result: %s", res.Value)
+	}
+	if len(calls) != 4 ||
+		calls[2] != `get_window_state:{"pid":42,"window_id":8}` ||
+		!strings.Contains(calls[3], `"element_token":"s06:5"`) {
+		t.Fatalf("expected full state re-read on baseline mismatch, got calls:\n%s", strings.Join(calls, "\n"))
 	}
 }

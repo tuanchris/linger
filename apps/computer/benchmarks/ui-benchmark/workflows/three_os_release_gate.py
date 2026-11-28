@@ -21,7 +21,7 @@ tier_scope = args.get("tier_scope", "quick")
 win_browser = args.get("win_browser", "auto")
 auto_fix = bool(args.get("auto_fix", False))
 suite20_dir = args.get("suite20_dir", "")
-repo_root = args.get("repo_root") or os.getcwd() or (WORKSPACES[0] if WORKSPACES else "")
+repo_root = args.get("repo_root") or os.getcwd()
 
 STAGE_SCHEMA = {
     "type": "object",
@@ -163,10 +163,15 @@ results = await parallel(stages, launch_stage)
 os_results = list(results[:3])
 gate_result = results[3]
 
-all_blockers = []
-for r in os_results + [gate_result]:
-    for b in r.get("blockers", []):
-        all_blockers.append(f"[{r['stage']}] {b}")
+def collect_blockers(stage_results):
+    found = []
+    for r in stage_results:
+        for b in r.get("blockers", []):
+            found.append(f"[{r['stage']}] {b}")
+    return found
+
+
+all_blockers = collect_blockers(os_results + [gate_result])
 
 if auto_fix and all_blockers:
     phase("Serialized Coordinator Fix Pass")
@@ -191,7 +196,12 @@ if auto_fix and all_blockers:
     gate_result = results[3]
 
 phase("Aggregate Release Summary")
-overall_pass = all(r.get("status") == "pass" for r in results)
+final_blockers = collect_blockers(results)
+overall_pass = (
+    all(r.get("status") == "pass" for r in results)
+    and not final_blockers
+    and all(r.get("cleanup_ok") is True for r in os_results)
+)
 verdict = "GO (All 4 stages passed)" if overall_pass else "NO-GO (Blockers remain)"
 
 lines = [

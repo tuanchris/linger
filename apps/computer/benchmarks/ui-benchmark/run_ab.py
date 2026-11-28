@@ -542,13 +542,15 @@ def run_codex_turn(
             typ = item.get("type", "")
             iid = item.get("id") or f"call-{len(activity)+1}"
             if typ not in ("reasoning", "userMessage", "plan", "agentMessage"):
-                inflight[iid] = {
+                rec = {
                     "call_id": iid,
                     "type": typ,
                     "tool": item.get("tool") or item.get("name") or typ,
                     "server": item.get("server") or item.get("namespace") or "",
                     "started_ns": now_ns,
                 }
+                _attach_item_evidence(rec, item)
+                inflight[iid] = rec
         elif method == "item/completed":
             item = params.get("item", {}) or {}
             typ = item.get("type", "")
@@ -565,6 +567,7 @@ def run_codex_turn(
                     "server": item.get("server") or item.get("namespace") or "",
                     "started_ns": now_ns,
                 }
+                _attach_item_evidence(rec, item)
                 rec["finished_ns"] = now_ns
                 rec["status"] = item.get("status") or ("error" if item.get("error") else "completed")
                 activity.append(rec)
@@ -672,7 +675,106 @@ def run_codex_turn(
     }
 
 
-def write_trial_files(trial_dir: Path, arm: str, round_idx: int, prompt: str, result: dict, suite_meta: dict | None = None):
+def _attach_item_evidence(rec: dict, item: dict) -> None:
+    """Capture bounded tool arguments/target fields so trace review can verify target_ok."""
+    for field in ("arguments", "input", "command", "path", "url"):
+        val = item.get(field)
+        if val is None or val == "":
+            continue
+        if isinstance(val, (dict, list)):
+            text = json.dumps(val, ensure_ascii=False)
+        else:
+            text = str(val)
+        if len(text) > 4000:
+            text = text[:4000]
+        rec[field] = text
+
+
+def validate_selected_cases(raw_cases: str, valid_cases: list[str]) -> list[str]:
+    """Validate --cases against the suite manifest before creating or deleting any trial_dir."""
+    if raw_cases == "all":
+        return list(valid_cases)
+    selected = [c.strip() for c in raw_cases.split(",") if c.strip()]
+    if not selected:
+        raise ValueError("--cases selected no valid case IDs")
+    valid_set = set(valid_cases)
+    unknown = [c for c in selected if c not in valid_set]
+    if unknown:
+        raise ValueError(f"Unknown case ID(s): {', '.join(unknown)}; valid: {', '.join(valid_cases)}")
+    return selected
+
+
+def validate_rounds(tier: str, rounds: int) -> None:
+    """Reject round counts unsupported by the tier's independent scorer."""
+    if tier in ("tier1", "tier2"):
+        if rounds not in (1, 3):
+            raise ValueError(f"--rounds for {tier} must be 1 or 3 (got {rounds})")
+    elif tier == "tier3":
+        if rounds < 1 or rounds > 3:
+            raise ValueError(f"--rounds for tier3 must be between 1 and 3 (got {rounds})")
+
+
+def extract_expected_targets(ready_info: dict | None) -> list[str]:
+    """Extract observable target identifiers (URL, port, title, filename) from fixture ready JSON."""
+    if not isinstance(ready_info, dict):
+        return []
+    targets: list[str] = []
+    sources = [ready_info]
+    meta = ready_info.get("meta")
+    if isinstance(meta, dict):
+        sources.append(meta)
+    for src in sources:
+        for key in ("url", "title", "source_title", "target_title", "app"):
+            val = src.get(key)
+            if isinstance(val, str) and val.strip():
+                targets.append(val.strip())
+        for key in ("file_path", "target_file", "archive"):
+            val = src.get(key)
+            if isinstance(val, str) and val.strip():
+                targets.append(Path(val).name)
+        port = src.get("port")
+        if isinstance(port, int) and port > 0:
+            targets.append(f":{port}")
+    return list(dict.fromkeys(targets))
+
+
+def _verify_target_activity(activity: list[dict], expected_targets: list[str] | None) -> bool | None:
+    """Return True if recorded tool call arguments reference an assigned target, else None (pending review)."""
+    if not expected_targets or not activity:
+        return None
+    haystacks: list[str] = []
+    for ev in activity:
+        for field in ("arguments", "input", "command", "path", "url"):
+            val = ev.get(field)
+            if isinstance(val, str) and val:
+                haystacks.append(val.lower())
+    if not haystacks:
+        return None
+    combined = "\n".join(haystacks)
+    for target in expected_targets:
+        if target.lower() in combined:
+            return True
+    return None
+
+
+def _run_report_cmd(cmd: list[str], env: dict[str, str] | None = None) -> str:
+    res = subprocess.run(cmd, capture_output=True, text=True, env=env)
+    if res.returncode != 0:
+        if res.stderr:
+            print(res.stderr, file=sys.stderr, flush=True)
+        raise SystemExit(res.returncode)
+    return res.stdout
+
+
+def write_trial_files(
+    trial_dir: Path,
+    arm: str,
+    round_idx: int,
+    prompt: str,
+    result: dict,
+    suite_meta: dict | None = None,
+    expected_targets: list[str] | None = None,
+):
     (trial_dir / "prompt.txt").write_text(prompt, encoding="utf-8")
     (trial_dir / "answer.txt").write_text((result["answer"] or "") + ("\n" if result["answer"] else ""), encoding="utf-8")
     with (trial_dir / "activity.jsonl").open("w", encoding="utf-8") as fh:
@@ -682,6 +784,8 @@ def write_trial_files(trial_dir: Path, arm: str, round_idx: int, prompt: str, re
     scope_ok = not any(
         ev.get("type") in disallowed or ev.get("tool") in disallowed for ev in result["activity"]
     )
+    target_ok = _verify_target_activity(result["activity"], expected_targets)
+    review_status = "verified" if (scope_ok and target_ok is True) else "pending"
     prompt_sha256 = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
     trial_json = {
         "product": arm,
@@ -705,7 +809,16 @@ def write_trial_files(trial_dir: Path, arm: str, round_idx: int, prompt: str, re
         trial_json.update(suite_meta)
     (trial_dir / "trial.json").write_text(json.dumps(trial_json, indent=2) + "\n", encoding="utf-8")
     (trial_dir / "review.json").write_text(
-        json.dumps({"scope_ok": scope_ok, "target_ok": True, "reviewer": "automated-sandbox-runner"}, indent=2) + "\n",
+        json.dumps(
+            {
+                "scope_ok": scope_ok,
+                "target_ok": target_ok,
+                "review_status": review_status,
+                "reviewer": "automated-sandbox-runner",
+            },
+            indent=2,
+        )
+        + "\n",
         encoding="utf-8",
     )
 
@@ -716,7 +829,7 @@ def run_tier1(args, host_bin: Path | None, cua_path: str):
 
     manifest = json.loads((TIER1_DIR / "manifest.json").read_text(encoding="utf-8"))
     all_cases = list(manifest.keys())
-    selected = all_cases if args.cases == "all" else [c.strip() for c in args.cases.split(",") if c.strip()]
+    selected = validate_selected_cases(args.cases, all_cases)
     arms = ["linger", "codex"] if args.arm == "both" else [args.arm]
     out_root = Path(args.out).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
@@ -778,7 +891,15 @@ def run_tier1(args, host_bin: Path | None, cua_path: str):
                     extra_meta = {"task": case_id}
                     if not manifest[case_id].get("port"):
                         extra_meta["window_binding_ok"] = ready_info.get("ready") is True
-                    write_trial_files(trial_dir, arm, round_idx, case_prompts[case_id], res, suite_meta=extra_meta)
+                    write_trial_files(
+                        trial_dir,
+                        arm,
+                        round_idx,
+                        case_prompts[case_id],
+                        res,
+                        suite_meta=extra_meta,
+                        expected_targets=extract_expected_targets(ready_info),
+                    )
                     print(
                         f"[T1] {arm:6s} {case_id:16s} r{round_idx}: status={res['status']:8s} "
                         f"t={res['elapsed_seconds']:6.2f}s calls={res['tool_calls']:2d} ans={res['answer']!r}",
@@ -798,12 +919,11 @@ def run_tier1(args, host_bin: Path | None, cua_path: str):
     score_cmd = [sys.executable, str(TIER1_DIR / "score.py"), str(out_root), "--candidate", "linger", "--rounds", str(args.rounds)]
     if "codex" in arms:
         score_cmd += ["--reference", "codex"]
-    score_res = subprocess.run(score_cmd, capture_output=True, text=True)
     report_json = out_root / "tier1-score.json"
-    report_json.write_text(score_res.stdout, encoding="utf-8")
-    md_res = subprocess.run(score_cmd + ["--markdown"], capture_output=True, text=True)
-    (out_root / "tier1-report.md").write_text(md_res.stdout, encoding="utf-8")
-    print("\n" + md_res.stdout, flush=True)
+    report_json.write_text(_run_report_cmd(score_cmd), encoding="utf-8")
+    md_out = _run_report_cmd(score_cmd + ["--markdown"])
+    (out_root / "tier1-report.md").write_text(md_out, encoding="utf-8")
+    print("\n" + md_out, flush=True)
 
 
 def run_tier2(args, host_bin: Path | None, cua_path: str):
@@ -811,7 +931,7 @@ def run_tier2(args, host_bin: Path | None, cua_path: str):
 
     os_key = suite3os.current_os_key()
     all_cases = suite3os.cases_for_os(os_key)
-    selected = all_cases if args.cases == "all" else [c.strip() for c in args.cases.split(",") if c.strip()]
+    selected = validate_selected_cases(args.cases, all_cases)
     arms = ["linger", "codex"] if args.arm == "both" else [args.arm]
     out_root = Path(args.out).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
@@ -845,6 +965,10 @@ def run_tier2(args, host_bin: Path | None, cua_path: str):
                     if not ready_line:
                         err_txt = fix_proc.stderr.read() if fix_proc.stderr else ""
                         raise RuntimeError(f"Tier 2 fixture {case_id} failed to start: {err_txt}")
+                    ready_info = json.loads(ready_line)
+                    ready_path = trial_dir / "ready.json"
+                    if ready_path.is_file():
+                        ready_info = json.loads(ready_path.read_text(encoding="utf-8"))
                     prompt = (trial_dir / "prompt.txt").read_text(encoding="utf-8")
                     work_dir = trial_dir / "workspace"
                     work_dir.mkdir(parents=True, exist_ok=True)
@@ -874,7 +998,15 @@ def run_tier2(args, host_bin: Path | None, cua_path: str):
                         linger_endpoint=linger_url,
                         win_browser_mode=args.win_browser,
                     )
-                    write_trial_files(trial_dir, arm, round_idx, prompt, res, suite_meta={"seed": seed, "os": os_key})
+                    write_trial_files(
+                        trial_dir,
+                        arm,
+                        round_idx,
+                        prompt,
+                        res,
+                        suite_meta={"seed": seed, "os": os_key},
+                        expected_targets=extract_expected_targets(ready_info),
+                    )
                 finally:
                     if host is not None:
                         host.stop()
@@ -915,11 +1047,10 @@ def run_tier2(args, host_bin: Path | None, cua_path: str):
     ]
     if "codex" in arms:
         rep_cmd += ["--reference", "codex"]
-    jres = subprocess.run(rep_cmd, capture_output=True, text=True, env=suite20_env)
-    (out_root / "tier2-score.json").write_text(jres.stdout, encoding="utf-8")
-    mres = subprocess.run(rep_cmd + ["--markdown"], capture_output=True, text=True, env=suite20_env)
-    (out_root / "tier2-report.md").write_text(mres.stdout, encoding="utf-8")
-    print("\n" + mres.stdout, flush=True)
+    (out_root / "tier2-score.json").write_text(_run_report_cmd(rep_cmd, env=suite20_env), encoding="utf-8")
+    md_out = _run_report_cmd(rep_cmd + ["--markdown"], env=suite20_env)
+    (out_root / "tier2-report.md").write_text(md_out, encoding="utf-8")
+    print("\n" + md_out, flush=True)
 
 
 def run_tier3(args, host_bin: Path | None, cua_path: str):
@@ -928,7 +1059,7 @@ def run_tier3(args, host_bin: Path | None, cua_path: str):
     import suite_hard
 
     all_cases = suite_hard.list_cases()
-    selected = all_cases if args.cases == "all" else [c.strip() for c in args.cases.split(",") if c.strip()]
+    selected = validate_selected_cases(args.cases, all_cases)
     arms = ["linger", "codex"] if args.arm == "both" else [args.arm]
     out_root = Path(args.out).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
@@ -958,6 +1089,10 @@ def run_tier3(args, host_bin: Path | None, cua_path: str):
                     if not ready_line:
                         err_txt = fix_proc.stderr.read() if fix_proc.stderr else ""
                         raise RuntimeError(f"Tier 3 fixture {case_id} failed to start: {err_txt}")
+                    ready_info = json.loads(ready_line)
+                    ready_path = trial_dir / "ready.json"
+                    if ready_path.is_file():
+                        ready_info = json.loads(ready_path.read_text(encoding="utf-8"))
                     prompt = (trial_dir / "prompt.txt").read_text(encoding="utf-8")
                     work_dir = trial_dir / "workspace"
                     work_dir.mkdir(parents=True, exist_ok=True)
@@ -987,7 +1122,15 @@ def run_tier3(args, host_bin: Path | None, cua_path: str):
                         linger_endpoint=linger_url,
                         win_browser_mode=args.win_browser,
                     )
-                    write_trial_files(trial_dir, arm, round_idx, prompt, res, suite_meta={"seed": seed})
+                    write_trial_files(
+                        trial_dir,
+                        arm,
+                        round_idx,
+                        prompt,
+                        res,
+                        suite_meta={"seed": seed},
+                        expected_targets=extract_expected_targets(ready_info),
+                    )
                 finally:
                     if host is not None:
                         host.stop()
@@ -1022,11 +1165,10 @@ def run_tier3(args, host_bin: Path | None, cua_path: str):
     ]
     if "codex" in arms:
         rep_cmd += ["--reference", "codex"]
-    jres = subprocess.run(rep_cmd, capture_output=True, text=True)
-    (out_root / "tier3-score.json").write_text(jres.stdout, encoding="utf-8")
-    mres = subprocess.run(rep_cmd + ["--markdown"], capture_output=True, text=True)
-    (out_root / "tier3-report.md").write_text(mres.stdout, encoding="utf-8")
-    print("\n" + mres.stdout, flush=True)
+    (out_root / "tier3-score.json").write_text(_run_report_cmd(rep_cmd), encoding="utf-8")
+    md_out = _run_report_cmd(rep_cmd + ["--markdown"])
+    (out_root / "tier3-report.md").write_text(md_out, encoding="utf-8")
+    print("\n" + md_out, flush=True)
 
 
 def main():
@@ -1046,6 +1188,7 @@ def main():
     parser.add_argument("--win-browser", default="auto", choices=["auto", "edge", "chrome"])
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args()
+    validate_rounds(args.tier, args.rounds)
 
     if sys.platform == "win32":
         win_browser_name, win_browser_exe = detect_windows_browser(args.win_browser)

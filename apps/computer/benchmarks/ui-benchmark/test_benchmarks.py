@@ -458,6 +458,80 @@ class Tier3HardSuiteTest(unittest.TestCase):
             g_touch = self._run_http_case("cross-surface-audit-waa", tier3_suite.SEEDS[0], neg_root, "linger", mutate_bad=True)
             self.assertFalse(g_touch["passed"])
 
+    def test_tier3_report_counts_missing_grades_and_omits_incomplete_ratio(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cid = tier3_suite.CASES[0]
+            for arm, sec in (("linger", 10.0), ("codex", 20.0)):
+                d = root / arm / cid / "r1"
+                d.mkdir(parents=True)
+                tier3_suite.write_json(d / "grade.json", {"passed": True, "elapsed_seconds": sec})
+            rep = tier3_suite.build_report(root, "linger", "codex", rounds=3)
+            self.assertEqual(rep["candidate_accuracy"], f"1/{len(tier3_suite.CASES) * 3}")
+            self.assertEqual(rep["candidate_missing"], len(tier3_suite.CASES) * 3 - 1)
+            row = rep["cases"][cid]
+            self.assertEqual(row["candidate_pass"], "1/3")
+            self.assertEqual(row["candidate_missing"], 2)
+            self.assertIsNone(row["candidate_median_s"])
+            self.assertNotIn("ratio_pct", row)
+            md = tier3_suite.format_markdown(rep)
+            self.assertIn("missing", md)
+
+
+class RunnerAndWorkflowSafetyTest(unittest.TestCase):
+    def test_run_ab_validation_and_target_review(self):
+        sys.path.insert(0, str(ROOT))
+        import run_ab
+
+        valid = ["short-lookup", "form"]
+        self.assertEqual(run_ab.validate_selected_cases("all", valid), valid)
+        self.assertEqual(run_ab.validate_selected_cases("form", valid), ["form"])
+        with self.assertRaises(ValueError):
+            run_ab.validate_selected_cases("../outside", valid)
+        with self.assertRaises(ValueError):
+            run_ab.validate_selected_cases("nonexistent", valid)
+
+        run_ab.validate_rounds("tier1", 1)
+        run_ab.validate_rounds("tier2", 3)
+        run_ab.validate_rounds("tier3", 2)
+        for bad_tier, bad_rounds in (("tier1", 2), ("tier2", 2), ("tier3", 0), ("tier3", 4)):
+            with self.assertRaises(ValueError):
+                run_ab.validate_rounds(bad_tier, bad_rounds)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t1 = Path(tmp) / "unverified"
+            t1.mkdir()
+            base_res = {
+                "session_id": "s1",
+                "model": "m",
+                "cli_version": "1",
+                "status": "answered",
+                "elapsed_seconds": 1.2,
+                "dispatch_ns": 1,
+                "answer_ns": 2,
+                "tool_calls": 1,
+                "answer": "OK",
+                "failure": None,
+                "activity": [{"tool": "ui_exec", "arguments": "await ui.page('http://127.0.0.1:1111/')"}],
+            }
+            run_ab.write_trial_files(t1, "linger", 1, "prompt", base_res, expected_targets=["http://127.0.0.1:9999/"])
+            rev1 = json.loads((t1 / "review.json").read_text(encoding="utf-8"))
+            self.assertIsNone(rev1["target_ok"])
+            self.assertEqual(rev1["review_status"], "pending")
+
+            t2 = Path(tmp) / "verified"
+            t2.mkdir()
+            run_ab.write_trial_files(t2, "linger", 1, "prompt", base_res, expected_targets=["http://127.0.0.1:1111/"])
+            rev2 = json.loads((t2 / "review.json").read_text(encoding="utf-8"))
+            self.assertTrue(rev2["target_ok"])
+            self.assertEqual(rev2["review_status"], "verified")
+
+    def test_release_gate_workflow_syntax_and_verdict_guards(self):
+        src = (ROOT / "workflows" / "three_os_release_gate.py").read_text(encoding="utf-8")
+        self.assertNotIn("WORKSPACES", src)
+        self.assertIn("final_blockers", src)
+        self.assertIn('cleanup_ok") is True', src)
+
 
 if __name__ == "__main__":
     unittest.main()

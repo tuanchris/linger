@@ -339,15 +339,9 @@ def start_trial(case, trial, seed, os_key=None, suite20_dir=None, stay=True):
         return
 
     if runner_kind == "linux-gtk-routing":
-        import fixture as tier1_fixture
         import gtk_fixture
 
-        orig_dataset = tier1_fixture.dataset
-        tier1_fixture.dataset = lambda _task: (meta["expected_code"], [], [])
-        try:
-            gtk_fixture.run("long-desk", trial, stop)
-        finally:
-            tier1_fixture.dataset = orig_dataset
+        gtk_fixture.run("long-desk", trial, stop, code_override=meta["expected_code"])
         return
 
     import gtk_desktop_tasks

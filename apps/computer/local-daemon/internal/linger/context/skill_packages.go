@@ -18,6 +18,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+
+	"gopkg.in/yaml.v3"
 )
 
 // skillsTargetPath is where a View's Skill packages are projected read-only.
@@ -165,68 +167,34 @@ func parseSkillPlatforms(content []byte) []string {
 	if end < 0 {
 		return nil
 	}
+	var frontmatter struct {
+		Platforms any `yaml:"platforms"`
+		Metadata  struct {
+			Platforms any `yaml:"platforms"`
+		} `yaml:"metadata"`
+	}
+	if err := yaml.Unmarshal([]byte(strings.Join(lines[1:end], "\n")), &frontmatter); err != nil {
+		return nil
+	}
 	var out []string
-	addValue := func(raw string) {
-		trimmed := strings.TrimSpace(raw)
-		trimmed = strings.Trim(trimmed, `"'`)
-		if p := normalizeSkillPlatform(trimmed); p != "" {
-			out = append(out, p)
-		}
-	}
-	parseInline := func(rest string) bool {
-		rest = strings.TrimSpace(rest)
-		if rest == "" {
-			return false
-		}
-		if strings.HasPrefix(rest, "[") && strings.HasSuffix(rest, "]") {
-			inner := strings.TrimSpace(rest[1 : len(rest)-1])
-			if inner == "" {
-				return true
+	collect := func(raw any) {
+		switch v := raw.(type) {
+		case string:
+			if p := normalizeSkillPlatform(v); p != "" {
+				out = append(out, p)
 			}
-			for _, part := range strings.Split(inner, ",") {
-				addValue(part)
-			}
-			return true
-		}
-		addValue(rest)
-		return true
-	}
-	inMetadata := false
-	collectingList := false
-	listIndent := -1
-	for i := 1; i < end; i++ {
-		line := lines[i]
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		indent := len(line) - len(strings.TrimLeft(line, " "))
-		if collectingList {
-			if indent >= listIndent && strings.HasPrefix(trimmed, "- ") {
-				addValue(strings.TrimPrefix(trimmed, "- "))
-				continue
-			}
-			collectingList = false
-		}
-		if indent == 0 {
-			inMetadata = trimmed == "metadata:"
-			if strings.HasPrefix(trimmed, "platforms:") {
-				rest := strings.TrimPrefix(trimmed, "platforms:")
-				if !parseInline(rest) {
-					collectingList = true
-					listIndent = indent
+		case []any:
+			for _, item := range v {
+				if s, ok := item.(string); ok {
+					if p := normalizeSkillPlatform(s); p != "" {
+						out = append(out, p)
+					}
 				}
 			}
-			continue
-		}
-		if inMetadata && strings.HasPrefix(trimmed, "platforms:") {
-			rest := strings.TrimPrefix(trimmed, "platforms:")
-			if !parseInline(rest) {
-				collectingList = true
-				listIndent = indent
-			}
 		}
 	}
+	collect(frontmatter.Platforms)
+	collect(frontmatter.Metadata.Platforms)
 	return out
 }
 

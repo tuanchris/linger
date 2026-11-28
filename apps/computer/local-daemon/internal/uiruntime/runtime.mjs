@@ -149,12 +149,19 @@ const bridgeBytecode = compiler.compile(`(() => {
     const isNoChange = /\\bsince_status=no_change\\b|\\bno change since\\b/i.test(text);
     const isDiff = /\\bsince_status=diff\\b/.test(text) || (/^since\\s+s[0-9a-f]+:/m.test(text) && !isNoChange);
     const reindexed = /^reindexed:/m.test(text);
+    const sinceMatch = /^since\\s+(s[0-9a-f]+):/m.exec(text) || /\\bno change since\\s+(s[0-9a-f]+)\\b/i.exec(text) || /\\bsince=(s[0-9a-f]+)\\b/.exec(text);
+    const baselineId = sinceMatch ? sinceMatch[1] : '';
     const prev = windowRowCaches.get(cacheKey);
+    const baselineMatches = Boolean(prev && prev.rows.size > 0 && baselineId && prev.snapshotId === baselineId);
+    if ((isDiff || isNoChange) && !reindexed && !baselineMatches) {
+      windowRowCaches.delete(cacheKey);
+      return { snapshotId, rows: new Map(), baselineMismatch: true };
+    }
     let rows;
-    if (isNoChange && prev && prev.rows.size > 0) {
+    if (isNoChange && baselineMatches) {
       rows = new Map(prev.rows);
     } else {
-      rows = (isDiff && !reindexed && prev && prev.rows.size > 0) ? new Map(prev.rows) : new Map();
+      rows = (isDiff && !reindexed && baselineMatches) ? new Map(prev.rows) : new Map();
       for (const line of text.split('\\n')) {
         const match = /^\\s*(?:([-+~])\\s+)?\\[(\\d+)\\]\\s+([^\\s"]+)(?:\\s+("(?:[^"\\\\]|\\\\.)*"))?(?=\\s|$)/.exec(line);
         if (!match) continue;
@@ -166,7 +173,7 @@ const bridgeBytecode = compiler.compile(`(() => {
       }
     }
     if (snapshotId) windowRowCaches.set(cacheKey, { snapshotId, rows: new Map(rows) });
-    return { snapshotId, rows };
+    return { snapshotId, rows, baselineMismatch: false };
   };
   const resolveWindowTarget = (snapshotId, rows, targetOrRole, name) => {
     if (!snapshotId) throw new Error('Window snapshot_id unavailable; observe again.');
@@ -424,22 +431,35 @@ const bridgeBytecode = compiler.compile(`(() => {
       if (!Number.isSafeInteger(pid) || pid <= 0 || !Number.isSafeInteger(window_id) || window_id <= 0)
         throw new Error('A window requires positive numeric process and window identifiers');
       const cacheKey = pid + ':' + window_id;
+      const prefix = 'window_id=' + window_id + ' pid=' + pid + ' ';
+      const hydrateView = async (result, revision) => {
+        const state = result.content?.find(part => part.type === 'text' && part.text.startsWith(prefix));
+        if (!state) return view(result, revision, { snapshotId: '', rows: new Map(), baselineMismatch: false });
+        const parsed = parseWindowView(cacheKey, state.text);
+        if (parsed.baselineMismatch) {
+          const fullPending = c.get_window_state({pid, window_id});
+          const fullRevision = revisions.computer;
+          const fullResult = await fullPending;
+          const fullState = fullResult.content?.find(part => part.type === 'text' && part.text.startsWith(prefix));
+          const fullParsed = fullState ? parseWindowView(cacheKey, fullState.text) : { snapshotId: '', rows: new Map(), baselineMismatch: false };
+          return view(fullResult, fullRevision, fullParsed);
+        }
+        return view(result, revision, parsed);
+      };
       const observe = async opts => {
         const extra = opts && typeof opts === 'object' ? opts : {};
         const pending = c.get_window_state({...extra, pid, window_id});
         const revision = revisions.computer;
-        return view(await pending, revision);
+        return hydrateView(await pending, revision);
       };
-      const view = (result, revision) => {
-        const prefix = 'window_id=' + window_id + ' pid=' + pid + ' ';
+      const view = (result, revision, parsed) => {
         const state = result.content?.find(part => part.type === 'text' && part.text.startsWith(prefix));
         const text = state?.text ?? 'Window tree unavailable; inspect the result or observe again.';
-        const parsed = state ? parseWindowView(cacheKey, text) : { snapshotId: '', rows: new Map() };
         const send = async (method, buildArgs) => {
           if (revision !== revisions.computer) throw new Error('Window observation expired; observe again');
           const pending = c[method](buildArgs());
           const nextRevision = revisions.computer;
-          return view(await pending, nextRevision);
+          return hydrateView(await pending, nextRevision);
         };
         return Object.freeze({
           ...result,
@@ -472,10 +492,24 @@ const bridgeBytecode = compiler.compile(`(() => {
           }),
           paste: async text => {
             if (revision !== revisions.computer) throw new Error('Window observation expired; observe again');
-            await c.clipboard_write({text: String(text)});
-            const pending = c.hotkey({pid, window_id, keys: [pasteModifier, 'v']});
-            const nextRevision = revisions.computer;
-            return view(await pending, nextRevision);
+            let previous = null;
+            try {
+              const prior = await c.clipboard_read({});
+              if (typeof prior?.structuredContent?.text === 'string') previous = prior.structuredContent.text;
+              else if (Array.isArray(prior?.content)) previous = textOf(prior);
+            } catch {
+              previous = null;
+            }
+            let pastedResult;
+            try {
+              await c.clipboard_write({text: String(text)});
+              pastedResult = await c.hotkey({pid, window_id, keys: [pasteModifier, 'v']});
+            } finally {
+              if (previous !== null) {
+                try { await c.clipboard_write({text: previous}); } catch {}
+              }
+            }
+            return hydrateView(pastedResult, revisions.computer);
           },
           press: (key, modifiers) => send('press_key', () => (modifiers ? {pid, window_id, key, modifiers} : {pid, window_id, key})),
           hotkey: keys => send('hotkey', () => ({pid, window_id, keys})),

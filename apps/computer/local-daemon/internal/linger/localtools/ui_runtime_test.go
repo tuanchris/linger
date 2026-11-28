@@ -910,3 +910,15 @@ func TestUnifiedUIImplicitClickAtPreservesViewportOnJSThrowAndCompactsPNG(t *tes
 		t.Fatalf("undelivered capture authorized click: reply=%s clickArgs=%v", undelivered, clickArgs)
 	}
 }
+
+func TestHashNormalizedCodePreservesInternalWhitespace(t *testing.T) {
+	a := hashNormalizedCode(`await v.type(1, "Save  File");`)
+	b := hashNormalizedCode(`await v.type(1, "Save File");`)
+	if a == b {
+		t.Fatalf("internal string whitespace should produce distinct hashes: %s", a)
+	}
+	c := hashNormalizedCode("  await v.type(1, \"Save File\"); \n")
+	if b != c {
+		t.Fatalf("leading/trailing whitespace should trim identically: %s vs %s", b, c)
+	}
+}

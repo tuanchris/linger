@@ -374,7 +374,7 @@ func (u *uiExecution) loopGuardReply(message string) json.RawMessage {
 }
 
 func hashNormalizedCode(code string) string {
-	normalized := strings.Join(strings.Fields(code), " ")
+	normalized := strings.TrimSpace(code)
 	sum := sha256.Sum256([]byte(normalized))
 	return hex.EncodeToString(sum[:16])
 }

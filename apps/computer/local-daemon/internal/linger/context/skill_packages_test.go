@@ -258,6 +258,16 @@ func TestParseSkillPlatforms(t *testing.T) {
 			content: "---\nname: demo\nmetadata:\n  platforms:\n    - linux\n    - darwin\n---\nBody\n",
 			want:    []string{"linux", "darwin"},
 		},
+		{
+			name:    "inline array with trailing yaml comment",
+			content: "---\nname: demo\nplatforms: [linux] # supported hosts\n---\nBody\n",
+			want:    []string{"linux"},
+		},
+		{
+			name:    "nested list item with trailing yaml comment",
+			content: "---\nname: demo\nmetadata:\n  platforms:\n    - windows # win11\n---\nBody\n",
+			want:    []string{"windows"},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

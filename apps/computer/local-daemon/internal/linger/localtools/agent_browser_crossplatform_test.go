@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -164,5 +165,34 @@ func TestLinuxAgentBrowserLaunchPacingBlockerAndSiteLock(t *testing.T) {
 	other := &operation{manager: m}
 	if _, err := other.launchLinuxAgentBrowser(t.Context(), json.RawMessage(`{"agent_browser":true,"urls":["https://shop.example.com/"]}`)); !errors.Is(err, errNotSent) || !strings.Contains(err.Error(), "COMPUTER_SITE_COOLDOWN") {
 		t.Fatalf("expected COMPUTER_SITE_COOLDOWN for other task, got %v", err)
+	}
+}
+
+func TestWindowsListAllWindowsRejectsErrorsAndMissingList(t *testing.T) {
+	runWithReply := func(t *testing.T, reply any) ([]listedWindowWithPID, error) {
+		t.Helper()
+		clientEnd, driverEnd := net.Pipe()
+		client := &mcpClient{stdin: clientEnd, stdout: clientEnd, done: make(chan struct{}), pending: map[uint64]chan rpcReply{}, writeSlot: make(chan struct{}, 1)}
+		go client.read()
+		t.Cleanup(func() { _ = driverEnd.Close(); _ = clientEnd.Close(); <-client.done })
+		go func() {
+			dec, enc := json.NewDecoder(driverEnd), json.NewEncoder(driverEnd)
+			var req struct{ ID uint64 }
+			if dec.Decode(&req) == nil {
+				_ = enc.Encode(map[string]any{"id": req.ID, "result": reply})
+			}
+		}()
+		c := &cuaSession{client: client}
+		return c.listAllWindows(t.Context())
+	}
+
+	if _, err := runWithReply(t, map[string]any{"isError": true, "structuredContent": map[string]any{"windows": []any{}}}); err == nil {
+		t.Fatal("listAllWindows accepted isError=true")
+	}
+	if _, err := runWithReply(t, map[string]any{"structuredContent": map[string]any{}}); err == nil {
+		t.Fatal("listAllWindows accepted missing windows array")
+	}
+	if wins, err := runWithReply(t, map[string]any{"structuredContent": map[string]any{"windows": []any{}}}); err != nil || len(wins) != 0 {
+		t.Fatalf("listAllWindows rejected valid empty windows list: wins=%v err=%v", wins, err)
 	}
 }

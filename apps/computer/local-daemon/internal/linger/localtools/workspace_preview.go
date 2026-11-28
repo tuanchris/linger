@@ -24,6 +24,7 @@ import (
 type workspacePreview struct {
 	mu       sync.Mutex
 	rootReal string
+	root     *os.Root
 	prefix   string
 	baseURL  string
 	server   *http.Server
@@ -38,13 +39,19 @@ func openWorkspacePreview(workingDir string) (*workspacePreview, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve workspace root: %w", err)
 	}
+	root, err := os.OpenRoot(rootReal)
+	if err != nil {
+		return nil, fmt.Errorf("open workspace root: %w", err)
+	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
+		_ = root.Close()
 		return nil, err
 	}
 	token := rand.Text()
 	p := &workspacePreview{
 		rootReal: rootReal,
+		root:     root,
 		prefix:   "/preview/" + token + "/",
 		baseURL:  "http://" + listener.Addr().String() + "/preview/" + token + "/",
 	}
@@ -68,6 +75,9 @@ func (p *workspacePreview) close() {
 	p.closed = true
 	p.mu.Unlock()
 	_ = p.server.Close()
+	if p.root != nil {
+		_ = p.root.Close()
+	}
 }
 
 func (p *workspacePreview) urlFor(realTarget, rawQuery, fragment string) (string, error) {
@@ -117,21 +127,28 @@ func (p *workspacePreview) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	if relReal, relErr := filepath.Rel(p.rootReal, realTarget); relErr != nil || hasDotSegment(filepath.ToSlash(relReal)) {
+	relReal, relErr := filepath.Rel(p.rootReal, realTarget)
+	if relErr != nil || relReal == "." || hasDotSegment(filepath.ToSlash(relReal)) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	info, err := os.Stat(realTarget)
+	// Open through the confined os.Root handle and stat the opened descriptor
+	// so symlink swaps or renames after EvalSymlinks cannot escape rootReal.
+	f, err := p.root.Open(relReal)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	defer f.Close()
+	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
-	f, err := os.Open(realTarget)
-	if err != nil {
-		http.Error(w, "not found", http.StatusNotFound)
-		return
-	}
-	defer f.Close()
 	if ct := previewContentType(realTarget); ct != "" {
 		w.Header().Set("Content-Type", ct)
 	}
