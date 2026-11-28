@@ -103,6 +103,9 @@ func (m *Manager) openCua(ctx context.Context, op *operation) (*cuaSession, []to
 		if err := interactiveSession(); err != nil {
 			return nil, nil, err
 		}
+		if themeDir := cuaCursorThemeDir(m.options.CuaPath); themeDir != "" {
+			environment = append(environment, "CUA_DRIVER_CURSOR_THEME_DIR="+themeDir)
+		}
 		// Applications that launch_app starts belong to the user. Only the
 		// driver joins the Operation's Job Object, so task end never closes
 		// them, as on macOS where Launch Services starts them.
@@ -115,6 +118,9 @@ func (m *Manager) openCua(ctx context.Context, op *operation) (*cuaSession, []to
 		// The signed application owns TCC permissions. Embedded mode here applies
 		// only to the proxy: it must not auto-launch another, prompting service.
 		environment = append(environment, "CUA_DRIVER_EMBEDDED=1")
+		if themeDir := cuaCursorThemeDir(m.options.CuaPath); themeDir != "" {
+			environment = append(environment, "CUA_DRIVER_CURSOR_THEME_DIR="+themeDir)
+		}
 		arguments = []string{"mcp", "--socket", socket}
 		servicePID = cuaServicePID(socket)
 	}
@@ -123,7 +129,8 @@ func (m *Manager) openCua(ctx context.Context, op *operation) (*cuaSession, []to
 	if client != nil {
 		var watcher *windowShareWatcher
 		if runtime.GOOS == "darwin" && op != nil {
-			watcher = newWindowShareWatcher(m.options.WindowShareHelperPath, func(uint32) {
+			watcher = newWindowShareWatcher(m.options.WindowShareHelperPath, func(event windowShareStoppedEvent) {
+				m.removeComputerUseWindow(op, event.WindowID)
 				if op.cancel != nil {
 					op.cancel()
 				}
@@ -529,10 +536,8 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 		confirmed = pickConfirmed
 		return nil, err
 	}
-	if runtime.GOOS == "darwin" && c.windowShare != nil {
-		if windowID, ok := arguments["window_id"].(float64); ok && windowID > 0 {
-			c.windowShare.watch(uint32(windowID))
-		}
+	if runtime.GOOS == "darwin" {
+		c.trackActiveWindow(ctx, arguments)
 	}
 	if name == "launch_app" && runtime.GOOS == "darwin" {
 		if c.snapshots != nil {
@@ -1085,15 +1090,71 @@ func (c *cuaSession) startSession(ctx context.Context, scope string) error {
 	if runtime.GOOS == "darwin" {
 		captureScope = "window"
 	}
-	result, err := c.client.request(ctx, "tools/call", map[string]any{"name": "start_session", "arguments": map[string]any{"session": label, "capture_scope": captureScope}})
+	arguments := map[string]any{"session": label, "capture_scope": captureScope}
+	hasCursorTheme := c.op != nil && c.op.manager != nil && cuaCursorThemeDir(c.op.manager.options.CuaPath) != ""
+	if hasCursorTheme {
+		arguments["cursor_theme"] = lingerCursorThemeID
+		arguments["cursor_motion"] = map[string]any{
+			"style": "signature_arc",
+			"effects": map[string]any{
+				"glow":   "on",
+				"ripple": "on",
+				"squish": "on",
+			},
+		}
+	}
+	result, err := c.client.request(ctx, "tools/call", map[string]any{"name": "start_session", "arguments": arguments})
+	if hasCursorTheme && ctx.Err() == nil && (err != nil || !confirmedStartSession(result, label)) {
+		result, err = c.client.request(ctx, "tools/call", map[string]any{
+			"name":      "start_session",
+			"arguments": map[string]any{"session": label, "capture_scope": captureScope},
+		})
+	}
 	if err != nil {
 		return err
 	}
-	var start cuaResult
-	if json.Unmarshal(result, &start) != nil || start.Structured.Session != label || start.Structured.Active == nil || !*start.Structured.Active {
+	if !confirmedStartSession(result, label) {
 		return errUnconfirmedSession
 	}
 	return nil
+}
+
+func confirmedStartSession(result json.RawMessage, label string) bool {
+	var start cuaResult
+	return json.Unmarshal(result, &start) == nil && !start.IsError && start.Structured.Session == label && start.Structured.Active != nil && *start.Structured.Active
+}
+
+func (c *cuaSession) trackActiveWindow(ctx context.Context, arguments map[string]any) {
+	var pid int
+	var windowID uint32
+	if rawPID, ok := arguments["pid"].(float64); ok && rawPID > 0 {
+		pid = int(rawPID)
+	}
+	if rawWin, ok := arguments["window_id"].(float64); ok && rawWin > 0 {
+		windowID = uint32(rawWin)
+	}
+	if (pid == 0 || windowID == 0) && c.op != nil {
+		if token, ok := arguments["element_token"].(string); ok && token != "" {
+			if key, found := c.op.reads.window(token); found {
+				if pid == 0 && key.pid > 0 {
+					pid = int(key.pid)
+				}
+				if windowID == 0 && key.window > 0 {
+					windowID = uint32(key.window)
+				}
+			}
+		}
+	}
+	if windowID == 0 {
+		return
+	}
+	bundleID, appName, _ := pidAppIdentity(ctx, pid)
+	if c.op != nil && c.op.manager != nil {
+		c.op.manager.recordComputerUseWindow(c.op, pid, bundleID, appName, windowID)
+	}
+	if c.windowShare != nil {
+		c.windowShare.watchWindow(windowID, pid, appName, bundleID)
+	}
 }
 
 // cuaInternalInput marks inputs run_actions sends, which read the window
@@ -1998,6 +2059,9 @@ func (c *cuaSession) endSession(ctx context.Context, label string) error {
 }
 
 func (c *cuaSession) close() error {
+	if c.op != nil && c.op.manager != nil {
+		c.op.manager.clearComputerUseOperation(c.op)
+	}
 	if c.windowShare != nil {
 		c.windowShare.close()
 	}

@@ -106,6 +106,10 @@ type Manager struct {
 	// paceAgentChrome.
 	paceMu   sync.Mutex
 	paceLast time.Time
+	// computerUseMu guards computerUseWindows, tracking the desktop windows
+	// currently operated by active Operations.
+	computerUseMu      sync.Mutex
+	computerUseWindows map[*operation]map[uint32]activeComputerUseWindow
 	// openCuaSession is a test seam; nil means openCua.
 	openCuaSession func(context.Context, *operation) (*cuaSession, []tool, error)
 }
@@ -763,6 +767,7 @@ func (op *operation) close() error {
 			op.manager.agentChromeOwner = nil
 		}
 		op.manager.mu.Unlock()
+		op.manager.clearComputerUseOperation(op)
 		op.cancel()
 		for _, server := range op.servers {
 			_ = server.server.Close()
