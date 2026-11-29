@@ -3,6 +3,7 @@ package migrations
 
 import (
 	"context"
+	_ "embed"
 	"fmt"
 	"io/fs"
 	"os"
@@ -13,17 +14,24 @@ import (
 	migrationfiles "github.com/simplexai-labs/linger/apps/teamhub/migrations"
 )
 
-// Up runs the database migrations compiled into the binary, serially.
+// forkSchema is the fork's own idempotent DDL, applied after the goose
+// migrations so it never takes a version upstream may use.
+//
+//go:embed fork_schema.sql
+var forkSchema string
+
+// Up runs the database migrations compiled into the binary, serially, then
+// the fork schema.
 func Up(ctx context.Context, databaseURL string) error {
-	return up(ctx, databaseURL, migrationfiles.Files)
+	return up(ctx, databaseURL, migrationfiles.Files, forkSchema)
 }
 
 // UpFrom runs database migrations serially from the given absolute directory; tests use it to replay part of the migration history.
 func UpFrom(ctx context.Context, databaseURL, directory string) error {
-	return up(ctx, databaseURL, os.DirFS(directory))
+	return up(ctx, databaseURL, os.DirFS(directory), "")
 }
 
-func up(ctx context.Context, databaseURL string, migrationFiles fs.FS) error {
+func up(ctx context.Context, databaseURL string, migrationFiles fs.FS, extraSchema string) error {
 	config, err := pgx.ParseConfig(databaseURL)
 	if err != nil {
 		return fmt.Errorf("parse database URL: %w", err)
@@ -51,6 +59,11 @@ func up(ctx context.Context, databaseURL string, migrationFiles fs.FS) error {
 	}
 	if _, err := provider.Up(ctx); err != nil {
 		return fmt.Errorf("apply migrations: %w", err)
+	}
+	if extraSchema != "" {
+		if _, err := lockConnection.ExecContext(ctx, extraSchema); err != nil {
+			return fmt.Errorf("apply fork schema: %w", err)
+		}
 	}
 	return nil
 }

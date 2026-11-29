@@ -1,9 +1,12 @@
--- +goose Up
+-- Fork-only schema, applied after the goose migrations on every Up. It
+-- stays outside goose's version sequence so an upstream migration can never
+-- share its number and be skipped as already applied (see FORK.md); every
+-- statement is idempotent for that reason.
+--
 -- Streamable HTTP MCP servers an Account adds on the Connectors page, and the
 -- Agents its Human grants them to. The Bearer token is sealed with
 -- TEAMHUB_SECRET_ENCRYPTION_KEY and never leaves TeamHub except as a header
--- Agent Service adds to one relayed request. Idempotent, so the fork can
--- renumber it after upstream's migrations (see FORK.md).
+-- Agent Service adds to one relayed request.
 CREATE TABLE IF NOT EXISTS public.custom_mcp_servers (
     id text PRIMARY KEY,
     account_id text NOT NULL REFERENCES public.accounts(id) ON DELETE CASCADE,
@@ -33,8 +36,3 @@ CREATE TABLE IF NOT EXISTS public.custom_mcp_agent_grants (
 CREATE INDEX IF NOT EXISTS custom_mcp_agent_grants_active_agent_idx
     ON public.custom_mcp_agent_grants (agent_actor_id, tenant_id)
     WHERE status = 'active';
-
--- +goose Down
-DROP TABLE IF EXISTS public.custom_mcp_agent_grants;
-
-DROP TABLE IF EXISTS public.custom_mcp_servers;
