@@ -18,7 +18,7 @@ import {
   updateInstallFor,
 } from "./updater.js";
 
-const RELEASES = "https://github.com/simplexai-labs/linger/releases";
+const RELEASES = "https://github.com/tuanchris/linger/releases";
 const PACKAGE = Buffer.from("new app archive");
 
 vi.mock("node:fs/promises", { spy: true });

@@ -8,8 +8,10 @@ import { z } from "zod";
 // the release of the version the signed manifest names, at
 // <feed>/download/desktop-v<version>/. A prerelease never becomes the latest
 // release, so it is never offered.
-export const DEFAULT_FEED_URL =
-  "https://github.com/simplexai-labs/linger/releases";
+// This fork updates only from its own releases. None carries a manifest
+// signed with the key below, so a fork build never replaces itself with an
+// upstream release; it is rebuilt from the fork instead (see FORK.md).
+export const DEFAULT_FEED_URL = "https://github.com/tuanchris/linger/releases";
 export const MANIFEST_FILE = "manifest.json";
 export const SIGNATURE_FILE = "manifest.json.sig";
 

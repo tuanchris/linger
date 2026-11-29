@@ -99,10 +99,10 @@ describe("update manifest", () => {
   it("finds the manifest in the latest release and packages in its own", () => {
     expect(feedUrls(DEFAULT_FEED_URL)).toEqual({
       manifest: new URL(
-        "https://github.com/simplexai-labs/linger/releases/latest/download/manifest.json",
+        "https://github.com/tuanchris/linger/releases/latest/download/manifest.json",
       ),
       signature: new URL(
-        "https://github.com/simplexai-labs/linger/releases/latest/download/manifest.json.sig",
+        "https://github.com/tuanchris/linger/releases/latest/download/manifest.json.sig",
       ),
     });
     expect(
@@ -115,7 +115,7 @@ describe("update manifest", () => {
       "https://releases.example.com/linger/download/desktop-v0.17.0/Linger-0.17.0-windows-x64-setup.exe",
     );
     expect(releasePageUrl(DEFAULT_FEED_URL, "0.17.0")).toBe(
-      "https://github.com/simplexai-labs/linger/releases/tag/desktop-v0.17.0",
+      "https://github.com/tuanchris/linger/releases/tag/desktop-v0.17.0",
     );
   });
 });
